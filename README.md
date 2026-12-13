@@ -4,6 +4,78 @@
 
 The project includes a freestanding kernel, Limine bootloader integration, framebuffer graphics, GUI components, and a custom compiler that generates LNX bytecode.
 
+## 🛠️ Build Tools
+
+LukaUTE uses the following development tools:
+
+| Tool | Purpose |
+|---|---|
+| GCC | Compiles C kernel source files |
+| GNU Binutils | Provides linker and binary utilities |
+| GNU Make | Automates the build process |
+| Limine | Bootloader |
+| NASM | Assembly development |
+| xorriso | Creates bootable ISO images |
+| QEMU | Runs and tests the operating system |
+| Python 3 | Runs the custom LNX compiler and IDE |
+| Tkinter | Provides the graphical IDE interface |
+
+### Installing Build Tools (Ubuntu / Linux Mint)
+
+```bash
+sudo apt update
+
+sudo apt install build-essential gcc g++ binutils make \
+    nasm xorriso qemu-system-x86 python3 python3-tk git
+```
+
+### Building LukaUTE
+
+1. Clone the repository:
+
+```bash
+git clone YOUR_GITHUB_REPOSITORY_URL
+```
+
+2. Enter the project directory:
+
+```bash
+cd LukaUTE
+```
+
+3. Build the kernel using the project's Makefile:
+
+```bash
+make
+```
+
+The exact build target depends on the Makefile included in the repository.
+
+### Running in QEMU
+
+If the build produces `LukaUTE.iso`, run:
+
+```bash
+qemu-system-x86_64 \
+    -M q35 \
+    -m 512M \
+    -cdrom LukaUTE.iso \
+    -boot d \
+    -display sdl \
+    -serial stdio
+```
+
+### Build Output
+
+The build is intended to produce:
+
+- Kernel ELF executable
+- Bootable ISO image
+- Compiled object files
+- LNX bytecode files for custom-language programs
+
+**Note:** Build instructions and output filenames may change as development progresses.
+
 ## Current Development
 
 This project is actively developed and tested using QEMU.
