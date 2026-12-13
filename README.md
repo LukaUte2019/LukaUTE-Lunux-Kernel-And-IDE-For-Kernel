@@ -30,6 +30,43 @@ This project is actively developed and tested using QEMU.
 - [x] Experimental GUI programming syntax
 - [x] IDE prototype using Python and Tkinter
 
+- [ ] ## ❌ Not Implemented Yet
+
+The following features are planned but have not been implemented:
+
+- [ ] USB keyboard driver
+- [ ] USB mouse driver
+- [ ] USB controller support (xHCI)
+- [ ] PS/2 keyboard and mouse support
+- [ ] Memory management
+- [ ] Physical memory manager
+- [ ] Virtual memory management
+- [ ] Interrupt Descriptor Table (IDT)
+- [ ] Hardware interrupt handling
+- [ ] Programmable Interrupt Controller (PIC/APIC)
+- [ ] Process management
+- [ ] Multitasking and thread scheduling
+- [ ] User mode (Ring 3)
+- [ ] System calls
+- [ ] Filesystem support
+- [ ] USB storage support
+- [ ] Keyboard input handling
+- [ ] Window dragging and resizing
+- [ ] Complete window manager
+- [ ] Window focus and task switching
+- [ ] Mouse cursor integration with USB input
+- [ ] Audio driver
+- [ ] Network driver
+- [ ] Hardware detection
+- [ ] Native application loading
+- [ ] Complete LNX Virtual Machine integration
+- [ ] Full C++ language compatibility
+- [ ] Standard library for the custom language
+- [ ] Installer
+- [ ] Real hardware compatibility testing
+
+These features are planned for future development. They should not be considered functional until implemented and tested.
+
 ## Kernel Architecture
 
 LukaUTE uses the Limine boot protocol to start its x86-64 kernel.
