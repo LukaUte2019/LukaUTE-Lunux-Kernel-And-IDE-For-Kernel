@@ -4,56 +4,117 @@
 
 The project includes a freestanding kernel, Limine bootloader integration, framebuffer graphics, GUI components, and a custom compiler that generates LNX bytecode.
 
-## 🛠️ Build Tools
 
-LukaUTE uses the following development tools:
+
+## Current Development
+
+This project is actively developed and tested using QEMU.
+
+### Implemented## 🛠️ Build Tools
+
+LukaUTE uses:
 
 | Tool | Purpose |
 |---|---|
-| GCC | Compiles C kernel source files |
-| GNU Binutils | Provides linker and binary utilities |
-| GNU Make | Automates the build process |
+| GCC | Compiling kernel C source |
+| GNU LD | Linking the kernel |
+| GNU Make | Build automation |
 | Limine | Bootloader |
 | NASM | Assembly development |
-| xorriso | Creates bootable ISO images |
-| QEMU | Runs and tests the operating system |
-| Python 3 | Runs the custom LNX compiler and IDE |
-| Tkinter | Provides the graphical IDE interface |
+| xorriso | Creating ISO images |
+| Python 3 | LNX program compilation |
+| QEMU | Testing the operating system |
 
-### Installing Build Tools (Ubuntu / Linux Mint)
+### 1. Install Dependencies
+
+Ubuntu / Linux Mint:
 
 ```bash
 sudo apt update
 
-sudo apt install build-essential gcc g++ binutils make \
-    nasm xorriso qemu-system-x86 python3 python3-tk git
+sudo apt install build-essential gcc binutils make \
+    nasm xorriso mtools python3 qemu-system-x86 git
 ```
 
-### Building LukaUTE
-
-1. Clone the repository:
+### 2. Clone the Repository
 
 ```bash
 git clone YOUR_GITHUB_REPOSITORY_URL
-```
-
-2. Enter the project directory:
-
-```bash
 cd LukaUTE
 ```
 
-3. Build the kernel using the project's Makefile:
+### 3. Prepare Limine
+
+The Makefile expects the Limine archive at:
+
+```text
+build/limine-binary.tar.gz
+```
+
+Make sure this archive is present before building.
+
+### 4. Build the Kernel
+
+To compile the kernel ELF:
 
 ```bash
 make
 ```
 
-The exact build target depends on the Makefile included in the repository.
+This produces:
 
-### Running in QEMU
+```text
+LukaUTE.elf
+```
 
-If the build produces `LukaUTE.iso`, run:
+### 5. Build the Bootable ISO
+
+Run:
+
+```bash
+make iso
+```
+
+The `iso` target automatically:
+
+1. Compiles the kernel.
+2. Assembles the LNX programs:
+   - `hello.lnx`
+   - `calculator.lnx`
+   - `paint.lnx`
+3. Generates the LNX program headers.
+4. Builds Limine if necessary.
+5. Creates the ISO directory structure.
+6. Copies the kernel, LNX programs and Limine boot files.
+7. Creates `LukaUTE.iso` using xorriso.
+8. Installs Limine BIOS boot support using `bios-install`.
+
+**You do not need to run `bios-install` manually** because the Makefile already does it.
+
+### 6. Fix Limine Permission Errors
+
+If you get `Permission denied`, run:
+
+```bash
+chmod +x build/limine/limine-binary/limine
+```
+
+Then retry:
+
+```bash
+make iso
+```
+
+### 7. Test the ISO
+
+Check that the ISO exists:
+
+```bash
+ls -lh LukaUTE.iso
+file LukaUTE.iso
+```
+
+### 8. Run LukaUTE in QEMU
 
 ```bash
 qemu-system-x86_64 \
@@ -65,22 +126,38 @@ qemu-system-x86_64 \
     -serial stdio
 ```
 
-### Build Output
+### 9. Run Tests
 
-The build is intended to produce:
+FAT32 filesystem test:
 
-- Kernel ELF executable
-- Bootable ISO image
-- Compiled object files
-- LNX bytecode files for custom-language programs
+```bash
+make test-fat32
+```
 
-**Note:** Build instructions and output filenames may change as development progresses.
+Input handling test:
 
-## Current Development
+```bash
+make test-input
+```
 
-This project is actively developed and tested using QEMU.
+### 10. Clean Build Files
 
-### Implemented
+```bash
+make clean
+```
+
+This removes compiled object files and `LukaUTE.elf`. It does not remove `LukaUTE.iso`.
+
+## 📦 Build Output
+
+| File | Description |
+|---|---|
+| `LukaUTE.elf` | Compiled kernel |
+| `LukaUTE.iso` | Bootable ISO image |
+| `programs/hello.lnx` | Hello program bytecode |
+| `programs/calculator.lnx` | Calculator bytecode |
+| `programs/paint.lnx` | Paint program bytecode |
+| `build/iso_root/` | ISO filesystem staging directory |
 
 - [x] x86-64 freestanding kernel
 - [x] Limine bootloader integration
