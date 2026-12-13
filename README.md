@@ -10,7 +10,7 @@ The project includes a freestanding kernel, Limine bootloader integration, frame
 
 This project is actively developed and tested using QEMU.
 
-### Implemented## 🛠️ Build Tools
+## 🛠️ Build Tools
 
 LukaUTE uses:
 
@@ -158,6 +158,8 @@ This removes compiled object files and `LukaUTE.elf`. It does not remove `LukaUT
 | `programs/calculator.lnx` | Calculator bytecode |
 | `programs/paint.lnx` | Paint program bytecode |
 | `build/iso_root/` | ISO filesystem staging directory |
+
+### Implemented
 
 - [x] x86-64 freestanding kernel
 - [x] Limine bootloader integration
