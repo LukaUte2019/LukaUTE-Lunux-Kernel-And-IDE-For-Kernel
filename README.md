@@ -35,7 +35,7 @@ This project is actively developed and tested using QEMU.
 The following features are planned but have not been implemented:
 
 - [ ] USB keyboard driver
-- [ ] USB mouse driver
+- [ ] USB mouse driver (Works on QEMU not on real hardware)
 - [ ] USB controller support (xHCI)
 - [ ] PS/2 keyboard and mouse support
 - [ ] Memory management
