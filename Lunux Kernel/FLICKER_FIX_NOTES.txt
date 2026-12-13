@@ -1,0 +1,31 @@
+LukaUTE display/input fix (2026-12-13)
+
+Changes:
+1. kernel/main.c initializes the physical memory manager before framebuffer_init().
+   framebuffer_init() allocates the backbuffer and previously skipped it because
+   memory_is_ready() was false.
+2. kernel/framebuffer.c adds render clipping and clips rectangle fills before
+   iterating pixels.
+3. gui/desktop.c draws only the damaged rectangle into the backbuffer during
+   window dragging, then presents that rectangle.
+4. kernel/xhci.c removes serial output for every mouse report. Serial logging in
+   the report hot path can stall input processing.
+5. Startup prints whether the framebuffer backbuffer was enabled.
+
+Build verification:
+- `make clean && make -j2` completed successfully without compiler warnings.
+- `make iso` reached ISO creation but could not run because xorriso is not
+  installed in the build environment. Install it with `sudo apt install xorriso`
+  and run `make iso`.
+
+Important limitation:
+The Limine framebuffer is a single scanout buffer. Backbuffer + dirty-region
+updates reduce flicker and rendering work, but guaranteed tear-free presentation
+requires a display driver with vblank-synchronized page flipping (for example,
+a DRM/KMS-style driver). This project does not yet implement that display path.
+
+USB input status in this source snapshot:
+- USB xHCI + boot-protocol HID mouse path exists.
+- There is no USB keyboard HID driver/report parser in this snapshot.
+- Linux uses USB/HID drivers -> Linux input core -> evdev/input handlers;
+  desktop software consumes those input events separately from the USB driver.
