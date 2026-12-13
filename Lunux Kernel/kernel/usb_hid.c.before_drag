@@ -1,0 +1,63 @@
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+
+#define MOUSE_SENSITIVITY 4
+
+#include "usb_hid.h"
+#include "cursor.h"
+#include "desktop.h"
+#include "window.h"
+
+static uint8_t mouse_buttons = 0;
+static bool mouse_initialized = false;
+
+void usb_hid_init(void)
+{
+    mouse_buttons = 0;
+    mouse_initialized = true;
+}
+
+bool usb_hid_mouse_report(const uint8_t *report, size_t length)
+{
+    if (!mouse_initialized || report == NULL || length < 3)
+        return false;
+
+    uint8_t old_buttons = mouse_buttons;
+    uint8_t buttons = report[0] & 0x07;
+
+    int dx = (int8_t)report[1];
+    int dy = (int8_t)report[2];
+
+    mouse_buttons = buttons;
+
+    /*
+     * Move and redraw only the cursor.
+     * Do not redraw the entire desktop here.
+     */
+    if (dx != 0 || dy != 0) {
+        cursor_move(
+            dx * MOUSE_SENSITIVITY,
+            dy * MOUSE_SENSITIVITY
+        );
+    }
+
+    /*
+     * Handle the left mouse button on press.
+     */
+    if ((buttons & 1U) && !(old_buttons & 1U)) {
+        window_mouse_click(cursor_x(), cursor_y());
+
+        /*
+         * A click can change windows, so redraw the desktop.
+         */
+        desktop_draw();
+    }
+
+    return true;
+}
+
+uint8_t usb_hid_mouse_buttons(void)
+{
+    return mouse_buttons;
+}
