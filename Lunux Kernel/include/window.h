@@ -39,7 +39,12 @@ void window_mouse_click(int mouse_x, int mouse_y);
 int window_mouse_move(int mouse_x, int mouse_y, int left_button_down);
 void window_get_drag_damage(int *x, int *y, int *w, int *h);
 void window_draw_all(void);
+int window_set_title(int id, const char *title);
+int window_get_rect(int id, int *x, int *y, int *width, int *height);
+int window_get_client_rect(int id, int *width, int *height);
 void window_close(int id);
+void window_show(int id);
+void window_hide(int id);
 void window_minimize(int id);
 void window_maximize(int id);
 

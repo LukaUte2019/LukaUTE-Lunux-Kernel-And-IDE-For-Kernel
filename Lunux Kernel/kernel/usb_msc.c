@@ -276,19 +276,25 @@ void usb_msc_init(void)
 bool usb_msc_probe(uint8_t slot, uint8_t speed)
 {
     (void)speed;
-    if (msc_count >= MSC_MAX_DEVICES)
+    if (msc_count >= MSC_MAX_DEVICES) {
+        serial_print("USB MSC: Maximum number of supported disks reached.\r\n");
         return false;
+    }
 
     uint64_t config_physical = 0;
     uint8_t *configuration = (uint8_t *)(uintptr_t)
         (memory_get_hhdm_offset() + (config_physical = physical_alloc_page()));
-    if (!config_physical || !configuration)
+    if (!config_physical || !configuration) {
+        serial_print("USB MSC: Configuration DMA page allocation failed.\r\n");
         return false;
+    }
 
     uint16_t config_length = 0;
     if (!xhci_usb_read_configuration(slot, configuration, 4096U,
-                                     &config_length))
+                                     &config_length)) {
+        serial_print("USB MSC: Could not read configuration descriptor.\r\n");
         return false;
+    }
 
     usb_msc_device_t *device = &msc_devices[msc_count];
     device->slot = slot;
@@ -298,15 +304,19 @@ bool usb_msc_probe(uint8_t slot, uint8_t speed)
                                  &device->endpoint_in,
                                  &device->max_packet_in,
                                  &device->endpoint_out,
-                                 &device->max_packet_out))
+                                 &device->max_packet_out)) {
+        serial_print("USB MSC: No SCSI/Bulk-Only interface with bulk IN and OUT endpoints.\r\n");
         return false;
+    }
 
     serial_print("USB MSC: SCSI transparent / Bulk-Only interface found.\r\n");
 
     if (!xhci_usb_control_transfer(slot, 0x00U, 9U,
                                    device->configuration_value, 0,
-                                   0, 0, false))
+                                   0, 0, false)) {
+        serial_print("USB MSC: SET_CONFIGURATION failed.\r\n");
         return false;
+    }
 
     (void)msc_bulk_only_reset(device);
     uint8_t max_lun = 0;
@@ -320,13 +330,17 @@ bool usb_msc_probe(uint8_t slot, uint8_t speed)
     if (!xhci_bulk_configure(slot, device->endpoint_in,
                              device->max_packet_in,
                              device->endpoint_out,
-                             device->max_packet_out))
+                             device->max_packet_out)) {
+        serial_print("USB MSC: Bulk endpoint configuration failed.\r\n");
         return false;
+    }
 
     device->command_buffer = (uint8_t *)msc_dma_alloc(&device->command_physical);
     device->data_buffer = (uint8_t *)msc_dma_alloc(&device->data_physical);
-    if (!device->command_buffer || !device->data_buffer)
+    if (!device->command_buffer || !device->data_buffer) {
+        serial_print("USB MSC: DMA buffer allocation failed.\r\n");
         return false;
+    }
     device->next_tag = 0;
     device->active = 1;
 
@@ -393,6 +407,7 @@ bool usb_msc_probe(uint8_t slot, uint8_t speed)
 
     int index = block_register_device(&block);
     if (index < 0) {
+        serial_print("USB MSC: Block device registration failed.\r\n");
         device->active = 0;
         return false;
     }

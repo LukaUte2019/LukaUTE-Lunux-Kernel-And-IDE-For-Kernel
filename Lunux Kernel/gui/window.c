@@ -716,6 +716,49 @@ void window_draw_all(void) {
     }
 }
 
+int window_set_title(int id, const char *title)
+{
+    if (!valid_window(id) || !title)
+        return -1;
+    copy_string(windows[id].title, sizeof(windows[id].title), title);
+    return 0;
+}
+
+int window_get_rect(int id, int *x, int *y, int *width, int *height)
+{
+    if (!valid_window(id))
+        return -1;
+    if (x) *x = windows[id].x;
+    if (y) *y = windows[id].y;
+    if (width) *width = windows[id].width;
+    if (height) *height = windows[id].height;
+    return 0;
+}
+
+int window_get_client_rect(int id, int *width, int *height)
+{
+    if (!valid_window(id))
+        return -1;
+    if (width) *width = client_width(&windows[id]);
+    if (height) *height = client_height(&windows[id]);
+    return 0;
+}
+
+void window_show(int id) {
+    if (!valid_window(id))
+        return;
+    windows[id].visible = 1;
+    windows[id].minimized = 0;
+    order_front(id);
+}
+
+void window_hide(int id) {
+    if (!valid_window(id))
+        return;
+    windows[id].visible = 0;
+    order_remove(id);
+}
+
 void window_close(int id) {
     if (id < 0 || id >= MAX_WINDOWS || !windows[id].visible)
         return;

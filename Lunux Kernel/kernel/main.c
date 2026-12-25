@@ -2,16 +2,25 @@
 #include <stddef.h>
 
 #include "limine.h"
+#include "arch.h"
 #include "framebuffer.h"
 #include "desktop.h"
 #include "xhci.h"
 #include "memory.h"
 #include "serial.h"
+#include "pci.h"
 #include "vfs.h"
 #include "lnx.h"
 #include "block.h"
 #include "usb_msc.h"
 #include "input.h"
+#include "dell_touchpad.h"
+#include "mouse.h"
+#include "usb_hid.h"
+
+/* Dell touchpad state */
+
+static dell_touchpad_state_t dell_touchpad;
 
 /* Limine requests */
 
@@ -33,7 +42,8 @@ static volatile uint64_t requests_end[] = LIMINE_REQUESTS_END_MARKER;
 
 /* Halt */
 
-static __attribute__((noreturn)) void halt(void) {
+static __attribute__((noreturn)) void halt(void)
+{
     for (;;) {
         __asm__ volatile ("cli; hlt");
     }
@@ -42,8 +52,8 @@ static __attribute__((noreturn)) void halt(void) {
 /* Kernel entry */
 
 __attribute__((used, noreturn))
-void kmain(void) {
-
+void kmain(void)
+{
     serial_init();
 
     serial_print("\r\nLukaUTE starting...\r\n");
@@ -63,10 +73,10 @@ void kmain(void) {
         halt();
     }
 
-    /* Initialize the physical memory manager first. The framebuffer
-       backbuffer allocates pages from this manager. */
+    /* Initialize physical memory manager */
 
     serial_print("Initializing memory manager...\r\n");
+
     memory_init();
 
     if (!memory_is_ready()) {
@@ -76,9 +86,23 @@ void kmain(void) {
 
     serial_print("Memory manager ready!\r\n");
 
-    /* Initialize framebuffer after memory is ready. */
+    /* Install the privilege-transition and exception infrastructure. */
+    if (arch_init() != 0) {
+        serial_print("ERROR: x86-64 architecture initialization failed!\r\n");
+        halt();
+    }
+
+    /* Inspect Intel LPSS I2C PCI controller */
+
+    serial_print("Inspecting Intel LPSS I2C controller...\r\n");
+
+    pci_debug_intel_lpss_i2c();
+    pci_probe_lpss_bar_size();
+
+    /* Initialize framebuffer */
 
     serial_print("Initializing framebuffer...\r\n");
+
     framebuffer_init();
 
     if (framebuffer_backbuffer_active()) {
@@ -87,23 +111,41 @@ void kmain(void) {
         serial_print("Framebuffer WARNING: backbuffer allocation failed.\r\n");
     }
 
-
     /* Initialize GUI */
 
     serial_print("Initializing LukaUTE GUI...\r\n");
+
     desktop_init();
     desktop_draw();
 
+    /* Initialize input */
 
-    /* Initialize the normalized keyboard/mouse input event core. */
+    serial_print("Initializing input core...\r\n");
+
     input_init();
+
+    dell_touchpad_init(&dell_touchpad);
+    dell_touchpad_input_init(&dell_touchpad);
+
+    /* Initialize Dell touchpad decoder */
+
+    serial_print("Initializing Dell touchpad decoder...\r\n");
+    serial_print("Dell touchpad decoder initialized!\r\n");
+
+    /* Initialize USB HID and PS/2 mouse */
+
+    usb_hid_init();
+    mouse_ps2_init();
+
     serial_print("Input core initialized!\r\n");
 
-    /* Initialize virtual filesystem */
-
+    /* Initialize VFS */
     serial_print("Initializing VFS...\r\n");
+
     vfs_init();
+
     serial_print("VFS initialized!\r\n");
+
     block_init();
     usb_msc_init();
 
@@ -117,22 +159,25 @@ void kmain(void) {
         serial_print("LNX program execution failed!\r\n");
     }
 
-    /* Initialize xHCI exactly once */
+    /* Re-enable boot console */
 
+    framebuffer_console_set_visible(1);
+
+    /* Initialize the USB host controller and enumerate connected devices.
+     * USB mass-storage probing is performed during xHCI enumeration, so this
+     * must run after block_init(), usb_msc_init(), and usb_hid_init(). */
     serial_print("Initializing USB xHCI...\r\n");
 
-    if (xhci_init()) {
-
-        serial_print("xHCI controller detected!\r\n");
-        serial_print("USB xHCI initialized successfully.\r\n");
-
-        /* Detect, reset and enumerate connected USB devices. */
-            xhci_scan_ports();
-
+    if (!xhci_init()) {
+        serial_print("USB ERROR: xHCI initialization failed; USB devices are unavailable.\r\n");
     } else {
-
-        serial_print("ERROR: xHCI initialization failed.\r\n");
-
+        serial_print("USB: xHCI controller initialized.\r\n");
+        serial_print("USB: powering/resetting ports and enumerating devices...\r\n");
+        if (!xhci_scan_ports()) {
+            serial_print("USB ERROR: xHCI port scan or device enumeration failed.\r\n");
+        } else {
+            serial_print("USB: initial device enumeration finished.\r\n");
+        }
     }
 
     /* Start desktop */
@@ -141,13 +186,13 @@ void kmain(void) {
 
     serial_print("LukaUTE desktop started!\r\n");
 
-    /*
-     * Main kernel loop.
-     * xHCI polling processes mouse Interrupt IN reports.
-     */
+    /* Main kernel loop */
 
     for (;;) {
         xhci_poll();
+        mouse_ps2_poll();
+        dell_touchpad_input_update();
+
         __asm__ volatile ("pause");
     }
 }

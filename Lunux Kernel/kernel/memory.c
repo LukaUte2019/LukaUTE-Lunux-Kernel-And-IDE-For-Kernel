@@ -11,8 +11,10 @@
 
 #define PTE_PRESENT         (1ULL << 0)
 #define PTE_WRITABLE        (1ULL << 1)
+#define PTE_USER            (1ULL << 2)
 #define PTE_PWT             (1ULL << 3)
 #define PTE_PCD             (1ULL << 4)
+#define PTE_NX              (1ULL << 63)
 
 #define PAGE_ADDRESS_MASK   0x000FFFFFFFFFF000ULL
 
@@ -495,6 +497,311 @@ void *memory_map_mmio(uint64_t physical_address, size_t size)
     serial_print("MEM: MMIO mapping complete.\r\n");
 
     return (void *)(uintptr_t)(virtual_start + offset);
+}
+
+
+/* Return the physical address of the currently active PML4. */
+uint64_t memory_current_address_space(void)
+{
+    return read_cr3() & PAGE_ADDRESS_MASK;
+}
+
+/* Convert a physical address through Limine's HHDM mapping. */
+void *memory_physical_to_virtual(uint64_t physical_address)
+{
+    if (!memory_ready || physical_address > UINT64_MAX - hhdm_offset)
+        return NULL;
+    return (void *)(uintptr_t)(hhdm_offset + physical_address);
+}
+
+/*
+ * Create a process page-table root. The kernel and HHDM live in the upper
+ * canonical half, so those PML4 entries are shared. All lower-half entries
+ * are intentionally left empty and belong to this process.
+ */
+uint64_t memory_create_address_space(void)
+{
+    if (!memory_ready || hhdm_offset == 0)
+        return 0;
+
+    uint64_t current_root = memory_current_address_space();
+    uint64_t new_root = physical_alloc_page();
+    if (current_root == 0 || new_root == 0)
+        return 0;
+
+    uint64_t *source = physical_to_virtual(current_root);
+    uint64_t *destination = physical_to_virtual(new_root);
+
+    for (size_t i = 256; i < 512; i++)
+        destination[i] = source[i];
+
+    /* Lower 256 entries remain zero from physical_alloc_page(). */
+    return new_root;
+}
+
+static uint64_t *user_get_or_create_table(uint64_t *parent_entry)
+{
+    if (!(*parent_entry & PTE_PRESENT)) {
+        uint64_t physical = physical_alloc_page();
+        if (physical == 0)
+            return NULL;
+        *parent_entry = physical | PTE_PRESENT | PTE_WRITABLE | PTE_USER;
+    }
+
+    /* User mappings must never traverse a supervisor-only intermediate. */
+    *parent_entry |= PTE_USER | PTE_WRITABLE;
+    return physical_to_virtual(*parent_entry & PAGE_ADDRESS_MASK);
+}
+
+/* Map one user-accessible 4 KiB page into a non-current or current address space. */
+bool memory_map_user_page_ex(uint64_t root_physical, uint64_t virtual_address,
+                             uint64_t physical_address, bool writable,
+                             bool executable)
+{
+    const uint64_t user_limit = 0x0000800000000000ULL;
+    if (!memory_ready || root_physical == 0 ||
+        (virtual_address & (PAGE_SIZE - 1)) != 0 ||
+        (physical_address & (PAGE_SIZE - 1)) != 0 ||
+        virtual_address >= user_limit || physical_address == 0)
+        return false;
+
+    uint64_t *pml4 = physical_to_virtual(root_physical);
+    if (!pml4)
+        return false;
+
+    uint64_t i4 = (virtual_address >> 39) & 0x1FF;
+    uint64_t i3 = (virtual_address >> 30) & 0x1FF;
+    uint64_t i2 = (virtual_address >> 21) & 0x1FF;
+    uint64_t i1 = (virtual_address >> 12) & 0x1FF;
+
+    uint64_t *pdpt = user_get_or_create_table(&pml4[i4]);
+    if (!pdpt)
+        return false;
+    uint64_t *pd = user_get_or_create_table(&pdpt[i3]);
+    if (!pd || (pd[i2] & (1ULL << 7)))
+        return false;
+    uint64_t *pt = user_get_or_create_table(&pd[i2]);
+    if (!pt || (pt[i1] & PTE_PRESENT))
+        return false;
+
+    pt[i1] = (physical_address & PAGE_ADDRESS_MASK) |
+             PTE_PRESENT | PTE_USER |
+             (writable ? PTE_WRITABLE : 0) |
+             (executable ? 0 : PTE_NX);
+
+    if (memory_current_address_space() == root_physical)
+        invalidate_page(virtual_address);
+    return true;
+}
+
+bool memory_map_user_page(uint64_t root_physical, uint64_t virtual_address,
+                          uint64_t physical_address, bool writable)
+{
+    return memory_map_user_page_ex(root_physical, virtual_address,
+                                   physical_address, writable, true);
+}
+
+void memory_switch_address_space(uint64_t root_physical)
+{
+    if (root_physical == 0)
+        return;
+    __asm__ volatile("mov %0, %%cr3" :: "r"(root_physical) : "memory");
+}
+
+/* Verify every page in a user buffer is present and has the U/S bit set. */
+bool memory_validate_user_range(const void *address, size_t length)
+{
+    const uint64_t user_limit = 0x0000800000000000ULL;
+    uint64_t start = (uint64_t)(uintptr_t)address;
+    if (length == 0)
+        return start < user_limit;
+    if (start >= user_limit || (uint64_t)length > user_limit - start)
+        return false;
+
+    uint64_t end = start + (uint64_t)length - 1;
+    uint64_t root_physical = memory_current_address_space();
+    uint64_t *pml4 = physical_to_virtual(root_physical);
+    if (!pml4)
+        return false;
+
+    uint64_t page = start & ~(PAGE_SIZE - 1);
+    uint64_t last_page = end & ~(PAGE_SIZE - 1);
+    for (;;) {
+        uint64_t i4 = (page >> 39) & 0x1FF;
+        uint64_t i3 = (page >> 30) & 0x1FF;
+        uint64_t i2 = (page >> 21) & 0x1FF;
+        uint64_t i1 = (page >> 12) & 0x1FF;
+        uint64_t e4 = pml4[i4];
+        if ((e4 & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER))
+            return false;
+        uint64_t *pdpt = physical_to_virtual(e4 & PAGE_ADDRESS_MASK);
+        uint64_t e3 = pdpt[i3];
+        if ((e3 & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER) ||
+            (e3 & (1ULL << 7)))
+            return false;
+        uint64_t *pd = physical_to_virtual(e3 & PAGE_ADDRESS_MASK);
+        uint64_t e2 = pd[i2];
+        if ((e2 & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER) ||
+            (e2 & (1ULL << 7)))
+            return false;
+        uint64_t *pt = physical_to_virtual(e2 & PAGE_ADDRESS_MASK);
+        uint64_t e1 = pt[i1];
+        if ((e1 & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER))
+            return false;
+
+        if (page == last_page)
+            break;
+        page += PAGE_SIZE;
+    }
+    return true;
+}
+
+
+/* Verify user pages are present and writable before a kernel copy-to-user. */
+bool memory_validate_user_write_range(const void *address, size_t length)
+{
+    const uint64_t user_limit = 0x0000800000000000ULL;
+    uint64_t start = (uint64_t)(uintptr_t)address;
+    if (length == 0)
+        return start < user_limit;
+    if (start >= user_limit || (uint64_t)length > user_limit - start)
+        return false;
+
+    uint64_t end = start + (uint64_t)length - 1;
+    uint64_t root_physical = memory_current_address_space();
+    uint64_t *pml4 = physical_to_virtual(root_physical);
+    if (!pml4)
+        return false;
+
+    uint64_t page = start & ~(PAGE_SIZE - 1);
+    uint64_t last_page = end & ~(PAGE_SIZE - 1);
+    for (;;) {
+        uint64_t i4 = (page >> 39) & 0x1FF;
+        uint64_t i3 = (page >> 30) & 0x1FF;
+        uint64_t i2 = (page >> 21) & 0x1FF;
+        uint64_t i1 = (page >> 12) & 0x1FF;
+        uint64_t e4 = pml4[i4];
+        if ((e4 & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER))
+            return false;
+        uint64_t *pdpt = physical_to_virtual(e4 & PAGE_ADDRESS_MASK);
+        uint64_t e3 = pdpt[i3];
+        if ((e3 & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER) ||
+            (e3 & (1ULL << 7)))
+            return false;
+        uint64_t *pd = physical_to_virtual(e3 & PAGE_ADDRESS_MASK);
+        uint64_t e2 = pd[i2];
+        if ((e2 & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER) ||
+            (e2 & (1ULL << 7)))
+            return false;
+        uint64_t *pt = physical_to_virtual(e2 & PAGE_ADDRESS_MASK);
+        uint64_t e1 = pt[i1];
+        if ((e1 & (PTE_PRESENT | PTE_USER | PTE_WRITABLE)) !=
+            (PTE_PRESENT | PTE_USER | PTE_WRITABLE))
+            return false;
+        if (page == last_page)
+            break;
+        page += PAGE_SIZE;
+    }
+    return true;
+}
+
+static bool translate_user_address(uint64_t root_physical,
+                                   uint64_t virtual_address,
+                                   uint64_t *physical_out)
+{
+    if (!root_physical || !physical_out ||
+        virtual_address >= 0x0000800000000000ULL)
+        return false;
+
+    uint64_t *pml4 = physical_to_virtual(root_physical);
+    if (!pml4)
+        return false;
+
+    uint64_t i4 = (virtual_address >> 39) & 0x1FF;
+    uint64_t i3 = (virtual_address >> 30) & 0x1FF;
+    uint64_t i2 = (virtual_address >> 21) & 0x1FF;
+    uint64_t i1 = (virtual_address >> 12) & 0x1FF;
+    uint64_t e4 = pml4[i4];
+    if ((e4 & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER))
+        return false;
+    uint64_t *pdpt = physical_to_virtual(e4 & PAGE_ADDRESS_MASK);
+    uint64_t e3 = pdpt[i3];
+    if ((e3 & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER) ||
+        (e3 & (1ULL << 7)))
+        return false;
+    uint64_t *pd = physical_to_virtual(e3 & PAGE_ADDRESS_MASK);
+    uint64_t e2 = pd[i2];
+    if ((e2 & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER) ||
+        (e2 & (1ULL << 7)))
+        return false;
+    uint64_t *pt = physical_to_virtual(e2 & PAGE_ADDRESS_MASK);
+    uint64_t e1 = pt[i1];
+    if ((e1 & (PTE_PRESENT | PTE_USER)) != (PTE_PRESENT | PTE_USER))
+        return false;
+
+    *physical_out = (e1 & PAGE_ADDRESS_MASK) |
+                    (virtual_address & (PAGE_SIZE - 1));
+    return true;
+}
+
+bool memory_read_address_space(uint64_t root_physical, uint64_t virtual_address,
+                               void *destination, size_t length)
+{
+    if ((!destination && length) ||
+        virtual_address >= 0x0000800000000000ULL ||
+        (uint64_t)length > 0x0000800000000000ULL - virtual_address)
+        return false;
+
+    uint8_t *out = (uint8_t *)destination;
+    while (length) {
+        uint64_t physical;
+        if (!translate_user_address(root_physical, virtual_address, &physical))
+            return false;
+        size_t offset = (size_t)(physical & (PAGE_SIZE - 1));
+        size_t chunk = (size_t)PAGE_SIZE - offset;
+        if (chunk > length)
+            chunk = length;
+        uint8_t *in = (uint8_t *)physical_to_virtual(physical & PAGE_ADDRESS_MASK);
+        if (!in)
+            return false;
+        in += offset;
+        for (size_t i = 0; i < chunk; i++)
+            out[i] = in[i];
+        out += chunk;
+        virtual_address += chunk;
+        length -= chunk;
+    }
+    return true;
+}
+
+bool memory_write_address_space(uint64_t root_physical, uint64_t virtual_address,
+                                const void *source, size_t length)
+{
+    if ((!source && length) ||
+        virtual_address >= 0x0000800000000000ULL ||
+        (uint64_t)length > 0x0000800000000000ULL - virtual_address)
+        return false;
+
+    const uint8_t *in = (const uint8_t *)source;
+    while (length) {
+        uint64_t physical;
+        if (!translate_user_address(root_physical, virtual_address, &physical))
+            return false;
+        size_t offset = (size_t)(physical & (PAGE_SIZE - 1));
+        size_t chunk = (size_t)PAGE_SIZE - offset;
+        if (chunk > length)
+            chunk = length;
+        uint8_t *out = (uint8_t *)physical_to_virtual(physical & PAGE_ADDRESS_MASK);
+        if (!out)
+            return false;
+        out += offset;
+        for (size_t i = 0; i < chunk; i++)
+            out[i] = in[i];
+        in += chunk;
+        virtual_address += chunk;
+        length -= chunk;
+    }
+    return true;
 }
 
 /* Return HHDM offset */

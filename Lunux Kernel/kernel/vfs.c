@@ -199,6 +199,32 @@ int vfs_read_file(const char *path, void *buffer,
     return 0;
 }
 
+int vfs_read_file_range(const char *path, uint64_t offset, void *buffer,
+                        size_t length, size_t *bytes_read) {
+    if (bytes_read)
+        *bytes_read = 0;
+    if (!path || (!buffer && length))
+        return -1;
+
+    if (fat32_path_is_mounted(path))
+        return fat32_read_file_range(path, offset, buffer, length, bytes_read);
+
+    int index = find_node(path);
+    if (index < 0 || nodes[index].is_directory ||
+        offset > nodes[index].size ||
+        (uint64_t)length > (uint64_t)nodes[index].size - offset)
+        return -1;
+
+    const uint8_t *source = nodes[index].data + (size_t)offset;
+    uint8_t *destination = (uint8_t *)buffer;
+    for (size_t i = 0; i < length; i++)
+        destination[i] = source[i];
+
+    if (bytes_read)
+        *bytes_read = length;
+    return 0;
+}
+
 int vfs_is_directory(const char *path) {
     if (fat32_path_is_mounted(path))
         return fat32_is_directory(path);

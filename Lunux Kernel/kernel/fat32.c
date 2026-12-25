@@ -492,6 +492,89 @@ int fat32_read_file(const char *path, void *buffer,
     return 0;
 }
 
+int fat32_read_file_range(const char *path, uint64_t offset, void *buffer,
+                          size_t length, size_t *bytes_read)
+{
+    if (bytes_read)
+        *bytes_read = 0;
+
+    fat_entry_t file;
+    if ((!buffer && length) || resolve_path(path, &file, 0) != 0 ||
+        (file.attributes & FAT_ATTR_DIRECTORY) ||
+        offset > file.size || (uint64_t)length > (uint64_t)file.size - offset)
+        return -1;
+
+    if (bytes_read)
+        *bytes_read = 0;
+    if (length == 0)
+        return 0;
+
+    uint64_t cluster_bytes = (uint64_t)fs.sectors_per_cluster * 512U;
+    uint64_t skip_clusters = offset / cluster_bytes;
+    if (skip_clusters >= FAT32_MAX_CLUSTERS_WALK)
+        return -1;
+
+    uint32_t cluster = file.first_cluster;
+    uint32_t walked = 0;
+
+    for (uint64_t i = 0; i < skip_clusters; i++) {
+        if (walked++ >= FAT32_MAX_CLUSTERS_WALK)
+            return -1;
+        uint32_t next = 0;
+        if (!valid_cluster(cluster) ||
+            fat_next_cluster(cluster, &next) != 0 ||
+            cluster_is_eoc(next) || next == 0x0FFFFFF7U ||
+            !valid_cluster(next))
+            return -1;
+        cluster = next;
+    }
+
+    uint64_t in_cluster = offset % cluster_bytes;
+    size_t output = 0;
+    uint8_t sector[512];
+
+    while (output < length) {
+        if (!valid_cluster(cluster))
+            return -1;
+
+        uint32_t first_sector = cluster_to_sector(cluster);
+        uint32_t sector_index = (uint32_t)(in_cluster / 512U);
+        uint32_t byte_index = (uint32_t)(in_cluster % 512U);
+
+        while (sector_index < fs.sectors_per_cluster && output < length) {
+            if (read_volume_sector(first_sector + sector_index, sector) != 0)
+                return -1;
+
+            size_t amount = 512U - byte_index;
+            if (amount > length - output)
+                amount = length - output;
+
+            uint8_t *dst = (uint8_t *)buffer;
+            for (size_t i = 0; i < amount; i++)
+                dst[output + i] = sector[byte_index + i];
+
+            output += amount;
+            sector_index++;
+            byte_index = 0;
+        }
+
+        in_cluster = 0;
+        if (output < length) {
+            uint32_t next = 0;
+            if (walked++ >= FAT32_MAX_CLUSTERS_WALK ||
+                fat_next_cluster(cluster, &next) != 0 ||
+                cluster_is_eoc(next) || next == 0x0FFFFFF7U ||
+                !valid_cluster(next))
+                return -1;
+            cluster = next;
+        }
+    }
+
+    if (bytes_read)
+        *bytes_read = output;
+    return 0;
+}
+
 int fat32_get_file_size(const char *path, uint64_t *size)
 {
     fat_entry_t entry;

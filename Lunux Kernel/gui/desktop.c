@@ -78,13 +78,15 @@ static void desktop_render(void)
         0x00FFFFFF
     );
 
-    framebuffer_console_redraw();
-
     window_draw_all();
 
     taskbar_draw();
 
     cursor_draw();
+
+    /* Keep diagnostics above desktop windows and the cursor in the right
+       sidebar so application redraws cannot cover the boot log. */
+    framebuffer_console_redraw();
 }
 
 void desktop_draw(void)

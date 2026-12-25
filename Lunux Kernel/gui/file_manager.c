@@ -1,7 +1,7 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#include "lnx.h"
+#include "exec.h"
 #include "file_manager.h"
 #include "vfs.h"
 #include "window.h"
@@ -51,36 +51,38 @@ static int is_device_path(const char *path)
            path[2] == 'e' && path[3] == 'v' && path[4] == '/';
 }
 
+static int ends_with(const char *text, const char *suffix)
+{
+    size_t text_len = 0;
+    size_t suffix_len = 0;
+    while (text && text[text_len]) text_len++;
+    while (suffix && suffix[suffix_len]) suffix_len++;
+    if (!text || !suffix || suffix_len > text_len)
+        return 0;
+    size_t offset = text_len - suffix_len;
+    for (size_t i = 0; i < suffix_len; i++) {
+        char a = text[offset + i];
+        char b = suffix[i];
+        if (a >= 'A' && a <= 'Z') a = (char)(a + ('a' - 'A'));
+        if (b >= 'A' && b <= 'Z') b = (char)(b + ('a' - 'A'));
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
 static const char *file_type(const char *name)
 {
-    const char *dot = 0;
-
-    while (*name) {
-        if (*name == '.')
-            dot = name;
-        name++;
-    }
-
-    if (!dot) return "File";
-
-    if (dot[1] == 'l' && dot[2] == 'n' &&
-        dot[3] == 'x' && !dot[4])
-        return "Program";
-
-    if (dot[1] == 't' && dot[2] == 'x' &&
-        dot[3] == 't' && !dot[4])
-        return "Text File";
-
-    if (dot[1] == 'c' && dot[2] == 'f' &&
-        dot[3] == 'g' && !dot[4])
-        return "Config";
-
-    if (dot[1] == 'b' && dot[2] == 'i' &&
-        dot[3] == 'n' && !dot[4])
-        return "Binary";
-
+    if (ends_with(name, ".lnx")) return "LukaUTE Program";
+    if (ends_with(name, ".elf") || ends_with(name, ".so"))
+        return "Linux Binary";
+    if (ends_with(name, ".exe")) return "Windows Program";
+    if (ends_with(name, ".dll")) return "Windows Library";
+    if (ends_with(name, ".txt")) return "Text File";
+    if (ends_with(name, ".cfg")) return "Config";
+    if (ends_with(name, ".bin")) return "Binary";
     return "File";
 }
+
 
 static void collect_entry(const char *path, int is_directory)
 {
@@ -146,18 +148,16 @@ static void file_manager_clicked(int id, int button_id)
 
     const char *name = basename(entries[index].path);
 
-    if (file_type(name)[0] == 'P') {
-        window_clear_text(fm_window);
-        window_append_text(fm_window, "Launching:");
-        window_append_text(fm_window, name);
-
-        lnx_run(entries[index].path);
-        return;
-    }
-
     window_clear_text(fm_window);
-    window_append_text(fm_window, "Selected file:");
+    window_append_text(fm_window, "Opening file:");
     window_append_text(fm_window, name);
+
+    int launch_result = exec_launch(entries[index].path, fm_window);
+    if (launch_result == EXEC_NOT_EXECUTABLE) {
+        window_clear_text(fm_window);
+        window_append_text(fm_window, "Selected file:");
+        window_append_text(fm_window, name);
+    }
 }
 
 static void draw_file_manager(void)

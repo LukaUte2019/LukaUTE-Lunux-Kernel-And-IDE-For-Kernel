@@ -16,6 +16,8 @@ int vfs_create_file(const char *path);
 int vfs_write_file(const char *path, const void *data, size_t size);
 int vfs_read_file(const char *path, void *buffer,
                   size_t capacity, size_t *bytes_read);
+int vfs_read_file_range(const char *path, uint64_t offset, void *buffer,
+                        size_t length, size_t *bytes_read);
 int vfs_is_directory(const char *path);
 int vfs_get_file_size(const char *path, uint64_t *size);
 int vfs_list(const char *path, vfs_list_callback callback);
