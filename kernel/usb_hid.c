@@ -4,6 +4,7 @@
 
 #define MOUSE_SENSITIVITY_DEFAULT 4
 #define MOUSE_SENSITIVITY_PS2 1
+#define MOUSE_SENSITIVITY_TOUCHPAD 1
 #define CURSOR_WIDTH 13
 #define CURSOR_HEIGHT 17
 
@@ -62,7 +63,9 @@ bool usb_hid_pointer_event(uint8_t source,
            USB mice/touchpads retain the existing desktop sensitivity. */
         int sensitivity = source == POINTER_SOURCE_PS2
                         ? MOUSE_SENSITIVITY_PS2
-                        : MOUSE_SENSITIVITY_DEFAULT;
+                        : (source == POINTER_SOURCE_TOUCHPAD
+                           ? MOUSE_SENSITIVITY_TOUCHPAD
+                           : MOUSE_SENSITIVITY_DEFAULT);
         cursor_move((int)(dx * sensitivity),
                     (int)(dy * sensitivity));
     }

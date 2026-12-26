@@ -7,6 +7,7 @@
 #include "memory.h"
 #include "block.h"
 #include "fat32.h"
+#include "ntfs.h"
 #include "serial.h"
 
 #define USB_CLASS_MASS_STORAGE 0x08U
@@ -45,6 +46,9 @@ typedef struct {
     uint8_t *command_buffer;
     uint64_t data_physical;
     uint8_t *data_buffer;
+    char vendor[9];
+    char product[17];
+    char revision[5];
     int active;
     int registered;
 } usb_msc_device_t;
@@ -208,6 +212,47 @@ static int msc_block_read(void *context, uint64_t lba,
 {
     return msc_read_write((usb_msc_device_t *)context,
                           lba, count, buffer, 0);
+}
+
+static int msc_block_write(void *context, uint64_t lba,
+                           uint32_t count, const void *buffer)
+{
+    return msc_read_write((usb_msc_device_t *)context,
+                          lba, count, (void *)buffer, 1);
+}
+
+static void copy_inquiry_text(char *destination, size_t capacity,
+                              const uint8_t *source, size_t length)
+{
+    size_t n = length < capacity - 1U ? length : capacity - 1U;
+    while (n && source[n - 1U] == ' ')
+        n--;
+    for (size_t i = 0; i < n; ++i) {
+        uint8_t c = source[i];
+        destination[i] = (c >= 0x20U && c < 0x7FU) ? (char)c : '?';
+    }
+    destination[n] = '\0';
+}
+
+static bool text_contains_ci(const char *text, const char *needle)
+{
+    if (!text || !needle || !*needle)
+        return false;
+    for (size_t i = 0; text[i]; ++i) {
+        size_t j = 0;
+        while (needle[j]) {
+            char a = text[i + j];
+            char b = needle[j];
+            if (a >= 'a' && a <= 'z') a = (char)(a - 32);
+            if (b >= 'a' && b <= 'z') b = (char)(b - 32);
+            if (!a || a != b)
+                break;
+            ++j;
+        }
+        if (!needle[j])
+            return true;
+    }
+    return false;
 }
 
 static bool parse_storage_interface(const uint8_t *configuration,
@@ -392,8 +437,14 @@ bool usb_msc_probe(uint8_t slot, uint8_t speed)
         return false;
     }
     device->sectors = (uint64_t)last_lba + 1ULL;
+    copy_inquiry_text(device->vendor, sizeof(device->vendor),
+                      &device->data_buffer[8], 8U);
+    copy_inquiry_text(device->product, sizeof(device->product),
+                      &device->data_buffer[16], 16U);
+    copy_inquiry_text(device->revision, sizeof(device->revision),
+                      &device->data_buffer[32], 4U);
 
-    block_device_t block;
+    block_device_t block = {0};
     block.name[0] = 's';
     block.name[1] = 'd';
     block.name[2] = (char)('a' + msc_count);
@@ -402,8 +453,29 @@ bool usb_msc_probe(uint8_t slot, uint8_t speed)
     block.sector_size = device->sector_size;
     block.context = device;
     block.read = msc_block_read;
-    block.write = 0;
+    block.write = msc_block_write;
+    block.flags = BLOCK_DEVICE_FLAG_USB | BLOCK_DEVICE_FLAG_REMOVABLE |
+                  BLOCK_DEVICE_FLAG_WRITABLE;
+    /* Do not let Windows formatting tools overwrite real removable media by
+       default. QEMU's virtual USB test disk is explicitly recognized as the
+       disposable development target. */
+    if (text_contains_ci(device->vendor, "QEMU") ||
+        text_contains_ci(device->product, "QEMU") ||
+        text_contains_ci(device->product, "VIRTUAL"))
+        block.flags |= BLOCK_DEVICE_FLAG_TEST_MEDIA;
+    for (size_t i = 0; i < sizeof(block.vendor); ++i)
+        block.vendor[i] = device->vendor[i];
+    for (size_t i = 0; i < sizeof(block.product); ++i)
+        block.product[i] = device->product[i];
+    for (size_t i = 0; i < sizeof(block.revision); ++i)
+        block.revision[i] = device->revision[i];
     block.present = 1;
+
+    serial_print("USB MSC: INQUIRY vendor=");
+    serial_print(device->vendor);
+    serial_print(" product=");
+    serial_print(device->product);
+    serial_print("\r\n");
 
     int index = block_register_device(&block);
     if (index < 0) {
@@ -425,13 +497,30 @@ bool usb_msc_probe(uint8_t slot, uint8_t speed)
         block_partition_t *partition = block_get_partition(i);
         if (!partition)
             continue;
-        if (fat32_mount(partition, FAT32_MOUNT_PATH) == 0) {
-            mounted = true;
-            break;
+        /* MBR type 0x07 and GPT Microsoft Basic Data commonly contain NTFS.
+         * Probe NTFS first for those partitions; all probes are read-only. */
+        if (partition->partition_type == 0x07U) {
+            if (ntfs_mount(partition, NTFS_MOUNT_PATH) == 0) {
+                mounted = true;
+                break;
+            }
+            if (fat32_mount(partition, FAT32_MOUNT_PATH) == 0) {
+                mounted = true;
+                break;
+            }
+        } else {
+            if (fat32_mount(partition, FAT32_MOUNT_PATH) == 0) {
+                mounted = true;
+                break;
+            }
+            if (ntfs_mount(partition, NTFS_MOUNT_PATH) == 0) {
+                mounted = true;
+                break;
+            }
         }
     }
     if (!mounted)
-        serial_print("USB MSC: No FAT32 partition could be mounted at /mnt/usb.\r\n");
+        serial_print("USB MSC: No supported FAT32 or NTFS volume could be mounted at /mnt/usb.\r\n");
 
     return true;
 }

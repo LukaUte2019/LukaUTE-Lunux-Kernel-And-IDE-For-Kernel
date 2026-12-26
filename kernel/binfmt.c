@@ -203,33 +203,121 @@ int binfmt_inspect_memory(const void *data, size_t available,
     return -1;
 }
 
+static int probe_read_exact(const char *path, uint64_t offset,
+                            void *buffer, size_t length)
+{
+    size_t bytes_read = 0;
+    if (vfs_read_file_range(path, offset, buffer, length, &bytes_read) != 0 ||
+        bytes_read != length)
+        return -1;
+    return 0;
+}
+
 int binfmt_probe_file(const char *path, binfmt_info_t *info)
 {
     if (!info)
         return -1;
     if (!path) {
         clear_info(info);
+        info->type = BINFMT_IO_ERROR;
         return -1;
     }
 
     uint64_t file_size = 0;
-    if (vfs_get_file_size(path, &file_size) != 0 || file_size == 0) {
+    if (vfs_get_file_size(path, &file_size) != 0) {
         clear_info(info);
+        info->type = BINFMT_IO_ERROR;
+        return -1;
+    }
+    if (file_size == 0) {
+        clear_info(info);
+        info->type = BINFMT_INVALID;
         return -1;
     }
 
-    size_t amount = file_size < BINFMT_HEADER_WINDOW ?
-                    (size_t)file_size : BINFMT_HEADER_WINDOW;
-    size_t bytes_read = 0;
-
-    if (vfs_read_file_range(path, 0, header_window, amount,
-                            &bytes_read) != 0 || bytes_read != amount) {
+    /* Start with the smallest common header.  Never issue a 64 KiB read just
+       to decide which executable loader should receive a file. */
+    size_t first_size = file_size < 64U ? (size_t)file_size : 64U;
+    if (probe_read_exact(path, 0, header_window, first_size) != 0) {
         clear_info(info);
+        info->type = BINFMT_IO_ERROR;
         return -1;
     }
 
-    return binfmt_inspect_memory(header_window, bytes_read,
-                                 file_size, info);
+    if (first_size >= 4U && header_window[0] == 'L' &&
+        header_window[1] == 'N' && header_window[2] == 'X' &&
+        header_window[3] == '1')
+        return binfmt_inspect_memory(header_window, first_size,
+                                     file_size, info);
+
+    if (first_size >= 4U && header_window[0] == 0x7FU &&
+        header_window[1] == 'E' && header_window[2] == 'L' &&
+        header_window[3] == 'F') {
+        if (first_size < ELF64_HEADER_SIZE)
+            return binfmt_inspect_memory(header_window, first_size,
+                                         file_size, info);
+
+        uint64_t phoff = get_u64(header_window + 32);
+        uint16_t phentsize = get_u16(header_window + 54);
+        uint16_t phnum = get_u16(header_window + 56);
+        uint64_t table_size = (uint64_t)phentsize * phnum;
+        uint64_t required = phoff + table_size;
+        if (required < phoff || required > file_size ||
+            required > sizeof(header_window)) {
+            info->type = BINFMT_INVALID;
+            return -1;
+        }
+        if (required > first_size &&
+            probe_read_exact(path, first_size, header_window + first_size,
+                             (size_t)(required - first_size)) != 0) {
+            clear_info(info);
+            info->type = BINFMT_IO_ERROR;
+            return -1;
+        }
+        return binfmt_inspect_memory(header_window, (size_t)required,
+                                     file_size, info);
+    }
+
+    if (first_size >= 2U && header_window[0] == 'M' &&
+        header_window[1] == 'Z') {
+        if (first_size < 64U)
+            return binfmt_inspect_memory(header_window, first_size,
+                                         file_size, info);
+
+        uint32_t pe_offset = get_u32(header_window + 0x3CU);
+        uint64_t coff_end = (uint64_t)pe_offset + 24U;
+        if (pe_offset < 64U || coff_end < pe_offset ||
+            coff_end > file_size || coff_end > sizeof(header_window)) {
+            info->type = BINFMT_INVALID;
+            return -1;
+        }
+        if (coff_end > first_size &&
+            probe_read_exact(path, first_size, header_window + first_size,
+                             (size_t)(coff_end - first_size)) != 0) {
+            clear_info(info);
+            info->type = BINFMT_IO_ERROR;
+            return -1;
+        }
+
+        uint16_t optional_size = get_u16(header_window + pe_offset + 20U);
+        uint64_t required = coff_end + optional_size;
+        if (required < coff_end || required > file_size ||
+            required > sizeof(header_window)) {
+            info->type = BINFMT_INVALID;
+            return -1;
+        }
+        if (required > coff_end &&
+            probe_read_exact(path, coff_end, header_window + coff_end,
+                             (size_t)(required - coff_end)) != 0) {
+            clear_info(info);
+            info->type = BINFMT_IO_ERROR;
+            return -1;
+        }
+        return binfmt_inspect_memory(header_window, (size_t)required,
+                                     file_size, info);
+    }
+
+    return binfmt_inspect_memory(header_window, first_size, file_size, info);
 }
 
 const char *binfmt_name(binfmt_type_t type)
@@ -242,6 +330,7 @@ const char *binfmt_name(binfmt_type_t type)
         case BINFMT_INVALID: return "Invalid executable";
         case BINFMT_UNSUPPORTED_ARCH: return "Unsupported architecture";
         case BINFMT_UNSUPPORTED_TYPE: return "Unsupported executable type";
+        case BINFMT_IO_ERROR: return "Executable file could not be read from the VFS or USB drive";
         default: return "Unknown file format";
     }
 }
@@ -274,6 +363,8 @@ const char *binfmt_description(const binfmt_info_t *info)
             return "This executable variant is not supported by the current x86-64 loader foundation.";
         case BINFMT_INVALID:
             return "The executable headers are invalid or incomplete.";
+        case BINFMT_IO_ERROR:
+            return "The file could not be read from the VFS or storage device.";
         default:
             return "This file is not a recognized LukaUTE, ELF, or PE executable.";
     }

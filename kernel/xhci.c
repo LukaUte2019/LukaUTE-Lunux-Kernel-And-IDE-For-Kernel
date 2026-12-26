@@ -907,6 +907,7 @@ static bool xhci_wait_event(uint8_t wanted_type,
                             uint8_t wanted_endpoint,
                             xhci_trb_t *result)
 {
+#ifdef XHCI_TRACE_TRANSFERS
     serial_print("xHCI DEBUG: Waiting for event type ");
     serial_print_number(wanted_type);
     serial_print(" slot ");
@@ -914,6 +915,7 @@ static bool xhci_wait_event(uint8_t wanted_type,
     serial_print(" endpoint ");
     serial_print_number(wanted_endpoint);
     serial_print(".\r\n");
+#endif
 
     for (uint32_t wait = 0; wait < 30000000U; wait++) {
         xhci_trb_t event;

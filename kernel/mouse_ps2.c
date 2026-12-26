@@ -184,13 +184,17 @@ void mouse_ps2_init(void)
         goto failed;
     uint8_t config = inb(PS2_DATA);
 
-    /* Polling mode: keep IRQ12 disabled until an interrupt handler exists.
-       Enable the auxiliary clock and disable controller translation. */
-    config &= (uint8_t)~0x02U;
-    config &= (uint8_t)~0x20U;
-    config &= (uint8_t)~0x40U;
+    /* Poll both ports without IRQs: clear IRQ1/IRQ12 enable bits, enable
+       both port clocks, and enable translation so the keyboard emits Set-1
+       scan codes consumed by keyboard_ps2.c. */
+    config &= (uint8_t)~0x01U; /* IRQ1 disabled: polling driver */
+    config &= (uint8_t)~0x02U; /* IRQ12 disabled: polling driver */
+    config &= (uint8_t)~0x10U; /* keyboard clock enabled */
+    config &= (uint8_t)~0x20U; /* auxiliary clock enabled */
+    config |= 0x40U;           /* translate keyboard Set-2 to Set-1 */
 
-    if (!controller_command(0x60U) || !controller_data(config))
+    if (!controller_command(0x60U) || !controller_data(config) ||
+        !controller_command(0xAEU) || !controller_command(0xA8U))
         goto failed;
 
     /* Reset mouse: ACK, BAT success (0xAA), then device ID. */

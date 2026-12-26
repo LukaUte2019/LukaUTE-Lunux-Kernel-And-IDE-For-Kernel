@@ -4,6 +4,27 @@
 #include "win32.h"
 #include "serial.h"
 #include "window.h"
+#include "framebuffer.h"
+#include "desktop.h"
+
+static int output_window = -1;
+
+void exec_set_output_window(int window_id)
+{
+    output_window = window_id;
+}
+
+void exec_output_write(const char *text)
+{
+    if (!text || !*text)
+        return;
+    if (output_window >= 0) {
+        window_append_text(output_window, text);
+        desktop_draw();
+    } else {
+        framebuffer_console_write(text);
+    }
+}
 
 static void show_status(int window_id, const char *text)
 {
@@ -26,6 +47,12 @@ int exec_launch(const char *path, int status_window)
         if (info.type == BINFMT_UNKNOWN) {
             show_status(status_window, "This file is not an executable program.");
             return EXEC_NOT_EXECUTABLE;
+        }
+
+        if (info.type == BINFMT_IO_ERROR) {
+            show_status(status_window,
+                        "Cannot read this file. Check the path or USB drive.");
+            return -1;
         }
 
         if (info.type == BINFMT_UNSUPPORTED_ARCH ||
@@ -64,8 +91,16 @@ int exec_launch(const char *path, int status_window)
                         "32-bit Windows DLL loading is not supported as a standalone launch.");
             return -2;
         }
-        show_status(status_window,
-                    "Starting PE32 x86 console program in compatibility mode...");
+        if (info.subsystem == 3U)
+            show_status(status_window,
+                        "Starting PE32 x86 Windows console application...");
+        else if (info.subsystem == 2U)
+            show_status(status_window,
+                        "Starting PE32 x86 Windows GUI application...");
+        else {
+            show_status(status_window, "Unsupported PE32 Windows subsystem.");
+            return -2;
+        }
         int result = exec_pe32_launch(path);
         show_status(status_window, result == 0 ?
                     "32-bit Windows application exited successfully." :
@@ -79,8 +114,16 @@ int exec_launch(const char *path, int status_window)
                         "Windows DLL loading is not supported as a standalone program.");
             return -2;
         }
-        show_status(status_window,
-                    "Starting PE32+ console program with the built-in Win32 API subset...");
+        if (info.subsystem == 3U)
+            show_status(status_window,
+                        "Starting PE32+ x86-64 Windows console application...");
+        else if (info.subsystem == 2U)
+            show_status(status_window,
+                        "Starting PE32+ x86-64 Windows GUI application...");
+        else {
+            show_status(status_window, "Unsupported PE32+ Windows subsystem.");
+            return -2;
+        }
         int result = exec_pe64_launch(path);
         show_status(status_window, result == 0 ?
                     "Windows console program exited successfully." :

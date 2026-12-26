@@ -5,6 +5,13 @@
 #define FAT32_MAX_NAME 256
 #define FAT32_MAX_CLUSTERS_WALK 262144U
 
+/* USB MSC currently stages up to 8 sectors (4 KiB) per SCSI READ(10).
+ * Cache four independent windows so FAT metadata, directory entries and
+ * sequential file data do not evict one another on every lookup. */
+#define FAT32_CACHE_SECTORS 8U
+#define FAT32_CACHE_SLOTS   4U
+#define FAT32_CACHE_BYTES   (FAT32_CACHE_SECTORS * 512U)
+
 #define FAT_ATTR_READ_ONLY 0x01U
 #define FAT_ATTR_HIDDEN    0x02U
 #define FAT_ATTR_SYSTEM    0x04U
@@ -26,6 +33,17 @@ static struct {
     uint32_t cluster_count;
     int mounted;
 } fs;
+
+typedef struct {
+    uint32_t first_sector;
+    uint32_t sector_count;
+    uint32_t age;
+    int valid;
+    uint8_t data[FAT32_CACHE_BYTES];
+} fat32_cache_entry_t;
+
+static fat32_cache_entry_t sector_cache[FAT32_CACHE_SLOTS];
+static uint32_t sector_cache_clock;
 
 typedef struct {
     char name[FAT32_MAX_NAME];
@@ -98,13 +116,74 @@ static void print_u32(uint32_t value)
     }
 }
 
+static void sector_cache_invalidate(void)
+{
+    for (unsigned i = 0; i < FAT32_CACHE_SLOTS; ++i) {
+        sector_cache[i].valid = 0;
+        sector_cache[i].sector_count = 0;
+        sector_cache[i].age = 0;
+    }
+    sector_cache_clock = 1;
+}
+
 static int read_volume_sector(uint32_t relative_lba, uint8_t *buffer)
 {
-    if (!fs.partition || relative_lba >= fs.total_sectors)
+    if (!fs.partition || !buffer || relative_lba >= fs.total_sectors)
         return -1;
-    return block_read(fs.partition->device,
-                      fs.partition->first_lba + relative_lba,
-                      1, buffer);
+
+    /* Fast path: satisfy single-sector metadata/data reads from the cache.
+     * An aligned 8-sector fill maps directly to one MSC READ(10) command. */
+    for (unsigned i = 0; i < FAT32_CACHE_SLOTS; ++i) {
+        fat32_cache_entry_t *entry = &sector_cache[i];
+        if (entry->valid && relative_lba >= entry->first_sector &&
+            relative_lba - entry->first_sector < entry->sector_count) {
+            const uint8_t *source = entry->data +
+                (size_t)(relative_lba - entry->first_sector) * 512U;
+            for (unsigned b = 0; b < 512U; ++b)
+                buffer[b] = source[b];
+            entry->age = ++sector_cache_clock;
+            return 0;
+        }
+    }
+
+    /* Choose an invalid slot first, otherwise evict the least-recently-used
+     * window. A cache miss reads several contiguous sectors at once. */
+    unsigned victim = 0;
+    for (unsigned i = 0; i < FAT32_CACHE_SLOTS; ++i) {
+        if (!sector_cache[i].valid) {
+            victim = i;
+            break;
+        }
+        if (sector_cache[i].age < sector_cache[victim].age)
+            victim = i;
+    }
+
+    uint32_t first = relative_lba & ~(FAT32_CACHE_SECTORS - 1U);
+    uint32_t count = fs.total_sectors - first;
+    if (count > FAT32_CACHE_SECTORS)
+        count = FAT32_CACHE_SECTORS;
+    if (count == 0 || count > FAT32_CACHE_SECTORS)
+        return -1;
+
+    fat32_cache_entry_t *entry = &sector_cache[victim];
+    entry->valid = 0; /* Do not expose stale contents after a failed read. */
+    if (block_read(fs.partition->device,
+                   fs.partition->first_lba + first, count,
+                   entry->data) != 0)
+        return -1;
+
+    entry->first_sector = first;
+    entry->sector_count = count;
+    entry->age = ++sector_cache_clock;
+    entry->valid = 1;
+
+    uint32_t index = relative_lba - first;
+    if (index >= count)
+        return -1;
+    const uint8_t *source = entry->data + (size_t)index * 512U;
+    for (unsigned b = 0; b < 512U; ++b)
+        buffer[b] = source[b];
+    return 0;
 }
 
 static uint32_t cluster_to_sector(uint32_t cluster)
@@ -342,6 +421,7 @@ int fat32_mount(block_partition_t *partition, const char *mount_path)
     fs.root_cluster = root_cluster;
     fs.first_data_sector = (uint32_t)first_data;
     fs.cluster_count = cluster_count;
+    sector_cache_invalidate();
     fs.mounted = 1;
 
     serial_print("FAT32: Mounted /dev/");

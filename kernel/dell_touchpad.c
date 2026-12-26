@@ -11,6 +11,84 @@ static uint16_t read_le16(const uint8_t *data)
 }
 
 
+bool dell_touchpad_parse_hid_descriptor(
+    const uint8_t *data,
+    size_t length,
+    dell_touchpad_hid_descriptor_t *descriptor
+)
+{
+    if (!data || !descriptor || length < 30U)
+        return false;
+
+    descriptor->hid_descriptor_length = read_le16(data + 0);
+    descriptor->report_descriptor_length = read_le16(data + 4);
+    descriptor->report_descriptor_register = read_le16(data + 6);
+    descriptor->input_register = read_le16(data + 8);
+    descriptor->max_input_length = read_le16(data + 10);
+    descriptor->output_register = read_le16(data + 12);
+    descriptor->max_output_length = read_le16(data + 14);
+    descriptor->command_register = read_le16(data + 16);
+    descriptor->data_register = read_le16(data + 18);
+    descriptor->vendor_id = read_le16(data + 20);
+    descriptor->product_id = read_le16(data + 22);
+    descriptor->version_id = read_le16(data + 24);
+
+    if (descriptor->hid_descriptor_length < 30U ||
+        descriptor->report_descriptor_length < 8U ||
+        descriptor->report_descriptor_register == 0U ||
+        descriptor->input_register == 0U ||
+        descriptor->max_input_length < 4U ||
+        descriptor->max_input_length > 512U ||
+        descriptor->command_register == 0U)
+        return false;
+
+    return true;
+}
+
+bool dell_touchpad_report_descriptor_has_id(
+    const uint8_t *data,
+    size_t length,
+    uint8_t report_id
+)
+{
+    if (!data || report_id == 0U)
+        return false;
+
+    size_t offset = 0;
+    while (offset < length) {
+        uint8_t prefix = data[offset++];
+
+        if (prefix == 0xFEU) { /* HID long item */
+            if (offset + 2U > length)
+                return false;
+            uint8_t item_length = data[offset];
+            offset += 2U; /* length and long-item tag */
+            if (item_length > length - offset)
+                return false;
+            offset += item_length;
+            continue;
+        }
+
+        uint8_t size_code = prefix & 0x03U;
+        size_t item_size = size_code == 3U ? 4U : size_code;
+        uint8_t item_type = (prefix >> 2) & 0x03U;
+        uint8_t item_tag = (prefix >> 4) & 0x0FU;
+        if (item_size > length - offset)
+            return false;
+
+        if (item_type == 1U && item_tag == 8U && item_size != 0U) {
+            uint32_t value = 0;
+            for (size_t i = 0; i < item_size; ++i)
+                value |= (uint32_t)data[offset + i] << (8U * i);
+            if ((uint8_t)value == report_id)
+                return true;
+        }
+        offset += item_size;
+    }
+    return false;
+}
+
+
 /*
  * Decode Dell DELL09E2 HID Report ID 0x04.
  *

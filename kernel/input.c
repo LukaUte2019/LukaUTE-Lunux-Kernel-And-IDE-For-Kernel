@@ -21,6 +21,10 @@ static uint8_t caps_lock;
 static char character_queue[INPUT_CHAR_CAPACITY];
 static volatile uint32_t character_head;
 static volatile uint32_t character_tail;
+static int32_t keyboard_pointer_dx;
+static int32_t keyboard_pointer_dy;
+static bool keyboard_pointer_click_pending;
+static uint8_t usb_arrow_repeat[4];
 
 static void queue_event(uint16_t type, uint16_t code, int32_t value)
 {
@@ -50,6 +54,11 @@ void input_init(void)
     event_head = event_tail = 0;
     character_head = character_tail = 0;
     caps_lock = 0;
+    keyboard_pointer_dx = 0;
+    keyboard_pointer_dy = 0;
+    keyboard_pointer_click_pending = false;
+    for (uint32_t i = 0; i < 4U; ++i)
+        usb_arrow_repeat[i] = 0;
     for (uint32_t i = 0; i < INPUT_KEY_MAX; i++)
         key_state[i] = 0;
     for (uint32_t i = 0; i < 6U; i++)
@@ -168,39 +177,95 @@ static uint16_t hid_usage_to_keycode(uint8_t usage)
     }
 }
 
-static char usage_to_ascii(uint8_t usage, bool shifted)
+static char keycode_to_ascii(uint16_t keycode)
 {
     static const char normal_digits[] = "1234567890";
     static const char shifted_digits[] = "!@#$%^&*()";
-    if (usage >= 0x04U && usage <= 0x1DU) {
-        char ch = (char)('a' + usage - 0x04U);
-        bool upper = shifted ^ (caps_lock != 0);
-        return upper ? (char)(ch - 'a' + 'A') : ch;
+    static const struct { uint16_t code; char value; } letters[] = {
+        {16,'q'}, {17,'w'}, {18,'e'}, {19,'r'}, {20,'t'}, {21,'y'},
+        {22,'u'}, {23,'i'}, {24,'o'}, {25,'p'}, {30,'a'}, {31,'s'},
+        {32,'d'}, {33,'f'}, {34,'g'}, {35,'h'}, {36,'j'}, {37,'k'},
+        {38,'l'}, {44,'z'}, {45,'x'}, {46,'c'}, {47,'v'}, {48,'b'},
+        {49,'n'}, {50,'m'}
+    };
+    bool shifted = input_key_down(42) || input_key_down(54);
+    bool upper = shifted ^ (caps_lock != 0);
+
+    for (size_t i = 0; i < sizeof(letters) / sizeof(letters[0]); ++i) {
+        if (letters[i].code == keycode) {
+            char ch = letters[i].value;
+            return upper ? (char)(ch - 'a' + 'A') : ch;
+        }
     }
-    if (usage >= 0x1EU && usage <= 0x27U) {
-        uint8_t i = (uint8_t)(usage - 0x1EU);
-        if (i == 9U)
-            i = 9U;
-        return shifted ? shifted_digits[i] : normal_digits[i];
-    }
-    switch (usage) {
-    case 0x28: return '\n';
-    case 0x2A: return '\b';
-    case 0x2B: return '\t';
-    case 0x2C: return ' ';
-    case 0x2D: return shifted ? '_' : '-';
-    case 0x2E: return shifted ? '+' : '=';
-    case 0x2F: return shifted ? '{' : '[';
-    case 0x30: return shifted ? '}' : ']';
-    case 0x31: return shifted ? '|' : '\\';
-    case 0x33: return shifted ? ':' : ';';
-    case 0x34: return shifted ? '"' : '\'';
-    case 0x35: return shifted ? '~' : '`';
-    case 0x36: return shifted ? '<' : ',';
-    case 0x37: return shifted ? '>' : '.';
-    case 0x38: return shifted ? '?' : '/';
+    if (keycode >= 2U && keycode <= 11U)
+        return shifted ? shifted_digits[keycode - 2U] :
+                         normal_digits[keycode - 2U];
+
+    switch (keycode) {
+    case 28: return '\n';
+    case 14: return '\b';
+    case 15: return '\t';
+    case 57: return ' ';
+    case 12: return shifted ? '_' : '-';
+    case 13: return shifted ? '+' : '=';
+    case 26: return shifted ? '{' : '[';
+    case 27: return shifted ? '}' : ']';
+    case 43: return shifted ? '|' : '\\';
+    case 39: return shifted ? ':' : ';';
+    case 40: return shifted ? '"' : '\'';
+    case 41: return shifted ? '~' : '`';
+    case 51: return shifted ? '<' : ',';
+    case 52: return shifted ? '>' : '.';
+    case 53: return shifted ? '?' : '/';
+    case 96: return '\n'; /* keypad Enter */
+    case 98: return '/';
     default: return 0;
     }
+}
+
+void input_keyboard_keycode(uint16_t keycode, bool pressed)
+{
+    if (keycode >= INPUT_KEY_MAX)
+        return;
+
+    bool was_down = input_key_down(keycode);
+    if (!pressed) {
+        input_report_key(keycode, 0);
+        return;
+    }
+
+    if (keycode == 58U && !was_down)
+        caps_lock ^= 1U;
+
+    /* Desktop navigation uses Ctrl+Arrow so ordinary arrows remain available
+     * to applications and terminal line editing. Ctrl state is normalized by
+     * this shared path for both PS/2 Set-1 and USB HID boot reports. */
+    bool control_down = input_key_down(29U) || input_key_down(97U);
+    if (control_down) {
+        switch (keycode) {
+        case 103: keyboard_pointer_dy -= 16; break; /* Ctrl+Up */
+        case 108: keyboard_pointer_dy += 16; break; /* Ctrl+Down */
+        case 105: keyboard_pointer_dx -= 16; break; /* Ctrl+Left */
+        case 106: keyboard_pointer_dx += 16; break; /* Ctrl+Right */
+        default: break;
+        }
+        /* Ctrl+Enter and keypad Ctrl+Enter activate the control under the
+         * keyboard pointer once per physical key press (not typematic repeat). */
+        if ((keycode == 28U || keycode == 96U) && !was_down)
+            keyboard_pointer_click_pending = true;
+    }
+    if (keyboard_pointer_dx > 4096) keyboard_pointer_dx = 4096;
+    if (keyboard_pointer_dx < -4096) keyboard_pointer_dx = -4096;
+    if (keyboard_pointer_dy > 4096) keyboard_pointer_dy = 4096;
+    if (keyboard_pointer_dy < -4096) keyboard_pointer_dy = -4096;
+
+    /* A repeated PS/2 make code is a key-repeat event. USB boot reports only
+       call this for transitions, so USB arrow repeat is synthesized below. */
+    input_report_key(keycode, was_down ? 2 : 1);
+
+    char ch = keycode_to_ascii(keycode);
+    if (ch && !((keycode == 28U || keycode == 96U) && control_down))
+        queue_character(ch);
 }
 
 static bool report_has_usage(const uint8_t *keys, uint8_t usage)
@@ -226,7 +291,7 @@ void input_keyboard_boot_report(const uint8_t *report, size_t length)
         uint8_t mask = (uint8_t)(1U << bit);
         uint16_t keycode = hid_usage_to_keycode(modifier_usages[bit]);
         if (keycode)
-            input_report_key(keycode, (modifiers & mask) != 0);
+            input_keyboard_keycode(keycode, (modifiers & mask) != 0);
     }
 
     /* ErrorRollOver (usage 1) means the key array is not trustworthy. */
@@ -249,25 +314,56 @@ void input_keyboard_boot_report(const uint8_t *report, size_t length)
         }
     }
 
-    bool shift = (modifiers & 0x22U) != 0;
     for (uint32_t i = 0; i < 6U; i++) {
         uint8_t usage = keys[i];
         if (!usage || report_has_usage(previous_keys, usage))
             continue;
         uint16_t code = hid_usage_to_keycode(usage);
         if (code) {
-            input_report_key(code, 1);
-            if (usage == 0x39U)
-                caps_lock ^= 1U;
-            char ch = usage_to_ascii(usage, shift);
-            if (ch)
-                queue_character(ch);
+            input_keyboard_keycode(code, true);
+        }
+    }
+
+    /* Boot-keyboard reports repeat at the interrupt polling interval. Use
+       report counts only for the four navigation keys; ordinary text keys
+       remain transition-driven until a general typematic timer is available. */
+    static const uint8_t arrow_usages[4] = { 0x52, 0x51, 0x50, 0x4F };
+    static const uint16_t arrow_codes[4] = { 103, 108, 105, 106 };
+    for (uint32_t a = 0; a < 4U; ++a) {
+        if (!report_has_usage(keys, arrow_usages[a])) {
+            usb_arrow_repeat[a] = 0;
+            continue;
+        }
+        if (report_has_usage(previous_keys, arrow_usages[a])) {
+            if (usb_arrow_repeat[a] < 255U)
+                usb_arrow_repeat[a]++;
+            if (usb_arrow_repeat[a] >= 25U) {
+                usb_arrow_repeat[a] = 20U; /* repeat every 5 reports */
+                input_keyboard_keycode(arrow_codes[a], true);
+            }
+        } else {
+            usb_arrow_repeat[a] = 0;
         }
     }
 
     for (uint32_t i = 0; i < 6U; i++)
         previous_keys[i] = keys[i];
     input_sync();
+}
+
+void input_keyboard_take_pointer_delta(int32_t *dx, int32_t *dy)
+{
+    if (dx) *dx = keyboard_pointer_dx;
+    if (dy) *dy = keyboard_pointer_dy;
+    keyboard_pointer_dx = 0;
+    keyboard_pointer_dy = 0;
+}
+
+bool input_keyboard_take_pointer_click(void)
+{
+    bool pending = keyboard_pointer_click_pending;
+    keyboard_pointer_click_pending = false;
+    return pending;
 }
 
 int input_keyboard_getchar(void)

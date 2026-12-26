@@ -7,11 +7,17 @@
 #include "window.h"
 #include "desktop.h"
 #include "framebuffer.h"
+#include "input.h"
+#include "keyboard_ps2.h"
+#include "mouse.h"
+#include "cursor.h"
+#include "xhci.h"
+#include "terminal.h"
 
 #define LNX_HEADER_SIZE 16
 #define LNX_STACK_SIZE 64
 #define LNX_MAX_FILE (LNX_HEADER_SIZE + VFS_MAX_FILE_SIZE)
-#define LNX_MAX_STEPS 100000
+#define LNX_MAX_STEPS 100000000U
 
 enum {
     LNX_HALT      = 0x00,
@@ -34,7 +40,10 @@ enum {
     LNX_TEXT      = 0x10,
     LNX_BUTTON    = 0x11,
     LNX_ONCLICK   = 0x12,
-    LNX_RET       = 0x13
+    LNX_RET       = 0x13,
+    LNX_READCHAR  = 0x14,
+    LNX_PUTCHAR   = 0x15,
+    LNX_SHELL     = 0x16
 };
 
 typedef struct {
@@ -94,8 +103,12 @@ static void output_text(const char *text) {
     /* Serial output is retained for debugging. */
     serial_print(text);
 
-    if (app_window >= 0)
+    if (app_window >= 0) {
         window_append_text(app_window, text);
+        /* PRINT often precedes a blocking READCHAR. Redraw immediately so
+           prompts and startup text are visible before waiting for a key. */
+        desktop_draw();
+    }
 }
 
 static void print_u32(uint32_t value) {
@@ -155,6 +168,9 @@ static int validate_code(uint32_t entry) {
             case LNX_DUP:
             case LNX_DROP:
             case LNX_PRINT_U32:
+            case LNX_READCHAR:
+            case LNX_PUTCHAR:
+            case LNX_SHELL:
                 break;
 
             case LNX_PUSH32:
@@ -293,6 +309,25 @@ static int validate_code(uint32_t entry) {
 }
 
 static int execute_code(uint32_t start_pc, int is_callback);
+
+/* READCHAR is a blocking VM operation, so it services both keyboard buses
+   and xHCI while waiting instead of relying on the outer desktop loop. */
+static int wait_for_terminal_character(void)
+{
+    for (;;) {
+        int ch = input_keyboard_getchar();
+        if (ch >= 0)
+            return ch;
+        if (!app_active)
+            return -1;
+
+        xhci_poll();
+        keyboard_ps2_poll();
+        mouse_ps2_poll();
+        cursor_keyboard_poll();
+        __asm__ volatile ("pause");
+    }
+}
 
 static void lnx_window_closed(int window_id)
 {
@@ -453,6 +488,30 @@ static int execute_code(uint32_t start_pc, int is_callback) {
 
                 print_u32((uint32_t)stack[--sp]);
                 break;
+
+            case LNX_READCHAR: {
+                if (sp >= LNX_STACK_SIZE)
+                    return lnx_error("stack overflow");
+                int ch = wait_for_terminal_character();
+                if (ch < 0)
+                    return 0; /* The terminal window was closed. */
+                stack[sp++] = ch;
+                break;
+            }
+
+            case LNX_SHELL:
+                terminal_shell_run(app_window, &current_app->is_active);
+                break;
+
+            case LNX_PUTCHAR: {
+                if (sp == 0)
+                    return lnx_error("stack underflow");
+                char text[2];
+                text[0] = (char)stack[--sp];
+                text[1] = '\0';
+                output_text(text);
+                break;
+            }
 
             case LNX_JMP:
             case LNX_JZ: {
@@ -643,6 +702,7 @@ int lnx_run(const char *path) {
         apps_initialized = 1;
     }
 
+    LnxApp *previous_app = current_app;
     int slot = -1;
 
     for (int i = 0; i < LNX_MAX_APPS; i++) {
@@ -673,36 +733,53 @@ int lnx_run(const char *path) {
             program_image,
             sizeof(program_image),
             &file_size
-        ) != 0)
-        return lnx_error("file not found");
+        ) != 0) {
+        int error = lnx_error("file not found");
+        current_app = previous_app;
+        return error;
+    }
 
-    if (file_size < LNX_HEADER_SIZE)
-        return lnx_error("file too small");
+    if (file_size < LNX_HEADER_SIZE) {
+        int error = lnx_error("file too small");
+        current_app = previous_app;
+        return error;
+    }
 
     if (program_image[0] != 'L' ||
         program_image[1] != 'N' ||
         program_image[2] != 'X' ||
-        program_image[3] != '1')
-        return lnx_error("invalid LNX signature");
+        program_image[3] != '1') {
+        int error = lnx_error("invalid LNX signature");
+        current_app = previous_app;
+        return error;
+    }
 
     if (program_image[4] != 1 ||
         program_image[5] != LNX_HEADER_SIZE ||
-        read_u16(&program_image[6]) != 0)
-        return lnx_error("unsupported LNX header");
+        read_u16(&program_image[6]) != 0) {
+        int error = lnx_error("unsupported LNX header");
+        current_app = previous_app;
+        return error;
+    }
 
     uint32_t code_size = read_u32(&program_image[8]);
     uint32_t entry = read_u32(&program_image[12]);
 
     if (code_size == 0 ||
         code_size > file_size - LNX_HEADER_SIZE ||
-        entry >= code_size)
-        return lnx_error("invalid program size or entry");
+        entry >= code_size) {
+        int error = lnx_error("invalid program size or entry");
+        current_app = previous_app;
+        return error;
+    }
 
     active_code = &program_image[LNX_HEADER_SIZE];
     active_code_size = code_size;
 
-    if (validate_code(entry) != 0)
+    if (validate_code(entry) != 0) {
+        current_app = previous_app;
         return -1;
+    }
 
     /* Hide the framebuffer boot log, but keep COM1 serial output. */
     framebuffer_console_set_visible(0);
@@ -713,20 +790,37 @@ int lnx_run(const char *path) {
     int window_w = screen_w > 680 ? 640 : screen_w - 20;
     int window_h = screen_h > 500 ? 440 : screen_h - 40;
 
-    if (window_w < 180 || window_h < 140)
-        return lnx_error("screen is too small");
+    if (window_w < 180 || window_h < 140) {
+        int error = lnx_error("screen is too small");
+        current_app = previous_app;
+        return error;
+    }
 
     int window_x = (screen_w - window_w) / 2;
     int window_y = (screen_h - window_h) / 2;
 
+    int is_terminal = 0;
+    const char *terminal_path = "/bin/terminal.lnx";
+    size_t path_i = 0;
+    while (path[path_i] && terminal_path[path_i] &&
+           path[path_i] == terminal_path[path_i])
+        path_i++;
+    is_terminal = path[path_i] == '\0' && terminal_path[path_i] == '\0';
+
     app_window = window_create(
-        "LNX GRAPHICS PROGRAM",
+        is_terminal ? "LukaUTE Terminal" : "LNX GRAPHICS PROGRAM",
         window_x, window_y,
         window_w, window_h
     );
 
-    if (app_window < 0)
-        return lnx_error("could not create application window");
+    if (app_window < 0) {
+        int error = lnx_error("could not create application window");
+        current_app = previous_app;
+        return error;
+    }
+
+    if (is_terminal)
+        window_set_terminal_mode(app_window, 1);
 
     app_active = 1;
 
@@ -736,7 +830,11 @@ int lnx_run(const char *path) {
     window_set_close_handler_for_window(
         app_window, lnx_window_closed);
 
-    output_text("LNX graphics program started\\n");
+    /* Present the new window before running bytecode. In particular, the
+       terminal's first READCHAR may block indefinitely. */
+    desktop_draw();
+    if (!is_terminal)
+        output_text("LNX graphics program started\n");
 
     int result = execute_code(entry, 0);
 
@@ -745,5 +843,6 @@ int lnx_run(const char *path) {
 
     desktop_draw();
 
+    current_app = previous_app;
     return result;
 }

@@ -261,7 +261,7 @@ int exec_elf64_launch(const char *path)
 
     current_process.active = false;
     if (process_output_length)
-        framebuffer_console_write(process_output);
+        exec_output_write(process_output);
     serial_print("ELF: Linux process returned to LukaUTE. Exit status=");
     if (current_process.exit_status == 0) {
         serial_print("0\r\n");

@@ -7,7 +7,10 @@
 
 extern volatile struct limine_framebuffer_request framebuffer_request;
 
+#define FRAMEBUFFER_MAX_OUTPUTS 8
 static struct limine_framebuffer *fb;
+static struct limine_framebuffer *framebuffer_outputs[FRAMEBUFFER_MAX_OUTPUTS];
+static uint32_t framebuffer_outputs_count;
 
 /* 8192 pages = 32 MiB maximum backbuffer. */
 #define BACKBUFFER_MAX_PAGES 8192
@@ -199,18 +202,84 @@ static int glyph(char c) {
     }
 }
 
+static bool framebuffer_is_usable(const struct limine_framebuffer *out)
+{
+    return out && out->address && out->width && out->height &&
+           out->pitch >= out->width * 4U && out->bpp == 32 &&
+           out->memory_model == LIMINE_FRAMEBUFFER_RGB &&
+           out->red_mask_size && out->green_mask_size &&
+           out->blue_mask_size;
+}
+
+static uint32_t scale_channel(uint32_t value, uint8_t bits)
+{
+    if (bits == 0) return 0;
+    if (bits >= 32) return value;
+    uint64_t maximum = (1ULL << bits) - 1ULL;
+    return (uint32_t)(((uint64_t)value * maximum + 127ULL) / 255ULL);
+}
+
+static uint32_t framebuffer_pack_color(const struct limine_framebuffer *out,
+                                       uint32_t color)
+{
+    uint32_t r = (color >> 16) & 0xFFU;
+    uint32_t g = (color >> 8) & 0xFFU;
+    uint32_t b = color & 0xFFU;
+    return (scale_channel(r, out->red_mask_size) << out->red_mask_shift) |
+           (scale_channel(g, out->green_mask_size) << out->green_mask_shift) |
+           (scale_channel(b, out->blue_mask_size) << out->blue_mask_shift);
+}
+
+static uint32_t framebuffer_unpack_color(const struct limine_framebuffer *out,
+                                         uint32_t pixel)
+{
+    uint64_t rmask = out->red_mask_size >= 32 ? 0xFFFFFFFFULL :
+        ((1ULL << out->red_mask_size) - 1ULL);
+    uint64_t gmask = out->green_mask_size >= 32 ? 0xFFFFFFFFULL :
+        ((1ULL << out->green_mask_size) - 1ULL);
+    uint64_t bmask = out->blue_mask_size >= 32 ? 0xFFFFFFFFULL :
+        ((1ULL << out->blue_mask_size) - 1ULL);
+    uint64_t r = ((uint64_t)pixel >> out->red_mask_shift) & rmask;
+    uint64_t g = ((uint64_t)pixel >> out->green_mask_shift) & gmask;
+    uint64_t b = ((uint64_t)pixel >> out->blue_mask_shift) & bmask;
+    if (rmask) r = r * 255ULL / rmask;
+    if (gmask) g = g * 255ULL / gmask;
+    if (bmask) b = b * 255ULL / bmask;
+    return ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
 void framebuffer_init(void)
 {
+    framebuffer_outputs_count = 0;
+
     if (!framebuffer_request.response ||
-        framebuffer_request.response->framebuffer_count == 0)
+        !framebuffer_request.response->framebuffers)
         return;
 
-    fb = framebuffer_request.response->framebuffers[0];
+    uint64_t available = framebuffer_request.response->framebuffer_count;
+    for (uint64_t i = 0; i < available &&
+         framebuffer_outputs_count < FRAMEBUFFER_MAX_OUTPUTS; i++) {
+        struct limine_framebuffer *candidate =
+            framebuffer_request.response->framebuffers[i];
+        if (!framebuffer_is_usable(candidate))
+            continue;
+
+        framebuffer_outputs[framebuffer_outputs_count++] = candidate;
+    }
+
+    if (framebuffer_outputs_count == 0)
+        return;
+
+    /* Use the first bootloader-provided output as the logical desktop surface.
+     * The renderer mirrors each present to every other output the firmware
+     * explicitly advertised. It does not program GPU connectors itself. */
+    fb = framebuffer_outputs[0];
 
     backbuffer_init();
 
     console_ready = true;
     framebuffer_console_redraw();
+    framebuffer_present();
 }
 
 void framebuffer_pixel(int x, int y, uint32_t color)
@@ -237,11 +306,24 @@ void framebuffer_pixel(int x, int y, uint32_t color)
         return;
     }
 
-    volatile uint32_t *pixel = (volatile uint32_t *)(
-        (uintptr_t)fb->address + offset
-    );
-
-    *pixel = color;
+    /* Low-memory fallback: fan a logical pixel out to all firmware surfaces.
+     * Fill the scaled destination rectangle so larger outputs have no holes. */
+    for (uint32_t i = 0; i < framebuffer_outputs_count; i++) {
+        struct limine_framebuffer *out = framebuffer_outputs[i];
+        uint64_t x0 = (uint64_t)x * out->width / fb->width;
+        uint64_t x1 = ((uint64_t)(x + 1) * out->width + fb->width - 1) /
+                      fb->width;
+        uint64_t y0 = (uint64_t)y * out->height / fb->height;
+        uint64_t y1 = ((uint64_t)(y + 1) * out->height + fb->height - 1) /
+                      fb->height;
+        if (x1 > out->width) x1 = out->width;
+        if (y1 > out->height) y1 = out->height;
+        uint32_t packed = framebuffer_pack_color(out, color);
+        volatile uint32_t *base = (volatile uint32_t *)(uintptr_t)out->address;
+        for (uint64_t oy = y0; oy < y1; oy++)
+            for (uint64_t ox = x0; ox < x1; ox++)
+                *(volatile uint32_t *)((uintptr_t)base + oy * out->pitch + ox * 4U) = packed;
+    }
 }
 
 void framebuffer_rect(int x, int y, int w, int h, uint32_t color)
@@ -529,6 +611,31 @@ uint32_t framebuffer_height(void) {
     return fb ? (uint32_t)fb->height : 0;
 }
 
+uint32_t framebuffer_output_count(void)
+{
+    return framebuffer_outputs_count;
+}
+
+uint32_t framebuffer_output_width(uint32_t index)
+{
+    return index < framebuffer_outputs_count ?
+        (uint32_t)framebuffer_outputs[index]->width : 0;
+}
+
+uint32_t framebuffer_output_height(uint32_t index)
+{
+    return index < framebuffer_outputs_count ?
+        (uint32_t)framebuffer_outputs[index]->height : 0;
+}
+
+uint32_t framebuffer_output_has_edid(uint32_t index)
+{
+    if (index >= framebuffer_outputs_count)
+        return 0;
+    return framebuffer_outputs[index]->edid &&
+           framebuffer_outputs[index]->edid_size >= 128U;
+}
+
 uint32_t framebuffer_get_pixel(int x, int y)
 {
     if (!fb || fb->bpp != 32)
@@ -550,7 +657,7 @@ uint32_t framebuffer_get_pixel(int x, int y)
         (uintptr_t)fb->address + offset
     );
 
-    return *pixel;
+    return framebuffer_unpack_color(fb, *pixel);
 }
 
 void framebuffer_clip_begin(int x, int y, int width, int height)
@@ -599,15 +706,27 @@ void framebuffer_present(void)
     if (!fb || !backbuffer_enabled)
         return;
 
-    volatile uint32_t *destination =
-        (volatile uint32_t *)(uintptr_t)fb->address;
+    for (uint32_t output_index = 0;
+         output_index < framebuffer_outputs_count; output_index++) {
+        struct limine_framebuffer *out = framebuffer_outputs[output_index];
+        volatile uint32_t *destination =
+            (volatile uint32_t *)(uintptr_t)out->address;
 
-    size_t words = backbuffer_bytes / 4;
-
-    for (size_t i = 0; i < words; i++) {
-        uint32_t *source = backbuffer_word(i * 4);
-        if (source)
-            destination[i] = *source;
+        for (uint64_t y = 0; y < out->height; y++) {
+            uint64_t source_y = y * fb->height / out->height;
+            for (uint64_t x = 0; x < out->width; x++) {
+                uint64_t source_x = x * fb->width / out->width;
+                size_t source_offset = (size_t)source_y * fb->pitch +
+                                       (size_t)source_x * 4U;
+                uint32_t *source = backbuffer_word(source_offset);
+                if (!source)
+                    continue;
+                size_t destination_offset = (size_t)y * out->pitch / 4U +
+                                            (size_t)x;
+                destination[destination_offset] =
+                    framebuffer_pack_color(out, *source);
+            }
+        }
     }
 }
 
@@ -625,25 +744,42 @@ void framebuffer_present_region(int x, int y, int width, int height)
     if (y1 < 0) y1 = 0;
     if (x2 > (int64_t)fb->width) x2 = (int64_t)fb->width;
     if (y2 > (int64_t)fb->height) y2 = (int64_t)fb->height;
-
     if (x2 <= x1 || y2 <= y1)
         return;
 
-    volatile uint32_t *destination =
-        (volatile uint32_t *)(uintptr_t)fb->address;
+    for (uint32_t output_index = 0;
+         output_index < framebuffer_outputs_count; output_index++) {
+        struct limine_framebuffer *out = framebuffer_outputs[output_index];
+        volatile uint32_t *destination =
+            (volatile uint32_t *)(uintptr_t)out->address;
 
-    for (int64_t row = y1; row < y2; row++) {
-        for (int64_t col = x1; col < x2; col++) {
-            size_t offset =
-                (size_t)row * fb->pitch + (size_t)col * 4;
+        /* Iterate the target rectangle corresponding to the dirty source
+         * region. Sampling remains nearest-neighbour and pitch-aware. */
+        uint64_t dx1 = (uint64_t)x1 * out->width / fb->width;
+        uint64_t dy1 = (uint64_t)y1 * out->height / fb->height;
+        uint64_t dx2 = ((uint64_t)x2 * out->width + fb->width - 1U) / fb->width;
+        uint64_t dy2 = ((uint64_t)y2 * out->height + fb->height - 1U) / fb->height;
+        if (dx2 > out->width) dx2 = out->width;
+        if (dy2 > out->height) dy2 = out->height;
 
-            uint32_t *source = backbuffer_word(offset);
+        for (uint64_t oy = dy1; oy < dy2; oy++) {
+            uint64_t source_y = oy * fb->height / out->height;
+            if (source_y < (uint64_t)y1 || source_y >= (uint64_t)y2)
+                continue;
+            for (uint64_t ox = dx1; ox < dx2; ox++) {
+                uint64_t source_x = ox * fb->width / out->width;
+                if (source_x < (uint64_t)x1 || source_x >= (uint64_t)x2)
+                    continue;
 
-            if (source) {
-                size_t destination_index =
-                    ((size_t)row * fb->pitch + (size_t)col * 4) / 4;
-
-                destination[destination_index] = *source;
+                size_t source_offset = (size_t)source_y * fb->pitch +
+                                       (size_t)source_x * 4U;
+                uint32_t *source = backbuffer_word(source_offset);
+                if (!source)
+                    continue;
+                size_t destination_offset = (size_t)oy * out->pitch / 4U +
+                                            (size_t)ox;
+                destination[destination_offset] =
+                    framebuffer_pack_color(out, *source);
             }
         }
     }

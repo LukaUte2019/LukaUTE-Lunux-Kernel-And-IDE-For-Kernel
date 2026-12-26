@@ -2,7 +2,9 @@
 #include "hello_lnx.h"
 #include "paint_lnx.h"
 #include "calculator_lnx.h"
+#include "terminal_lnx.h"
 #include "fat32.h"
+#include "ntfs.h"
 #include "block.h"
 
 typedef struct {
@@ -140,6 +142,10 @@ void vfs_init(void) {
     vfs_write_file("/bin/paint.lnx",
                    paint_lnx_program,
                    paint_lnx_program_len);
+
+    vfs_write_file("/bin/terminal.lnx",
+                   terminal_lnx_program,
+                   terminal_lnx_program_len);
 }
 
 int vfs_mkdir(const char *path) {
@@ -176,6 +182,8 @@ int vfs_read_file(const char *path, void *buffer,
                   size_t capacity, size_t *bytes_read) {
     if (fat32_path_is_mounted(path))
         return fat32_read_file(path, buffer, capacity, bytes_read);
+    if (ntfs_path_is_mounted(path))
+        return ntfs_read_file(path, buffer, capacity, bytes_read);
 
     int index = find_node(path);
 
@@ -208,6 +216,8 @@ int vfs_read_file_range(const char *path, uint64_t offset, void *buffer,
 
     if (fat32_path_is_mounted(path))
         return fat32_read_file_range(path, offset, buffer, length, bytes_read);
+    if (ntfs_path_is_mounted(path))
+        return ntfs_read_file_range(path, offset, buffer, length, bytes_read);
 
     int index = find_node(path);
     if (index < 0 || nodes[index].is_directory ||
@@ -228,6 +238,8 @@ int vfs_read_file_range(const char *path, uint64_t offset, void *buffer,
 int vfs_is_directory(const char *path) {
     if (fat32_path_is_mounted(path))
         return fat32_is_directory(path);
+    if (ntfs_path_is_mounted(path))
+        return ntfs_is_directory(path);
 
     int index = find_node(path);
     return index >= 0 && nodes[index].is_directory;
@@ -238,6 +250,8 @@ int vfs_get_file_size(const char *path, uint64_t *size) {
         return -1;
     if (fat32_path_is_mounted(path))
         return fat32_get_file_size(path, size);
+    if (ntfs_path_is_mounted(path))
+        return ntfs_get_file_size(path, size);
 
     int index = find_node(path);
     if (index < 0 || nodes[index].is_directory)
@@ -252,6 +266,8 @@ int vfs_list(const char *path, vfs_list_callback callback) {
 
     if (fat32_path_is_mounted(path))
         return fat32_list(path, callback);
+    if (ntfs_path_is_mounted(path))
+        return ntfs_list(path, callback);
 
     if (string_equal(path, "/dev"))
         return block_list_paths(callback);

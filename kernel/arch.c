@@ -3,6 +3,7 @@
 
 #include "arch.h"
 #include "serial.h"
+#include "memory.h"
 
 #define KERNEL_CS 0x08
 #define KERNEL_DS 0x10
@@ -262,12 +263,108 @@ static void print_hex64(uint64_t value)
     serial_write(text, sizeof(text) - 1);
 }
 
-void arch_exception_handler(uint64_t vector, uint64_t error)
+/*
+ * The assembly stub passes both the hardware exception frame and a saved
+ * general-register image.  The latter is particularly useful for PE32 faults:
+ * a null indirect call leaves the caller's return address and arguments at
+ * the user ESP, while the faulting EIP/CR2 are both zero.
+ */
+static void print_reg(const char *name, uint64_t value)
 {
+    arch_serial_text("  ");
+    arch_serial_text(name);
+    arch_serial_text("=");
+    print_hex64(value);
+    arch_serial_text("\r\n");
+}
+
+void arch_exception_handler(uint64_t vector, uint64_t error,
+                            const uint64_t *frame, const uint64_t *regs)
+{
+    uint64_t cr2 = 0;
+    uint64_t cr3 = 0;
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+    if (vector == 14)
+        __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+
     arch_serial_text("\r\nARCH FATAL: CPU exception vector=");
     print_hex64(vector);
     arch_serial_text(" error=");
     print_hex64(error);
+
+    if (frame) {
+        arch_serial_text("\r\n  RIP=");
+        print_hex64(frame[2]);
+        arch_serial_text(" CS=");
+        print_hex64(frame[3]);
+        arch_serial_text(" RFLAGS=");
+        print_hex64(frame[4]);
+        if ((frame[3] & 3U) == 3U) {
+            arch_serial_text("\r\n  user RSP=");
+            print_hex64(frame[5]);
+            arch_serial_text(" SS=");
+            print_hex64(frame[6]);
+        }
+    }
+
+    if (regs && frame && (frame[3] & 3U) == 3U) {
+        arch_serial_text("\r\n  Saved user registers (R15..RAX):\r\n");
+        print_reg("RAX", regs[14]);
+        print_reg("RBX", regs[13]);
+        print_reg("RCX", regs[12]);
+        print_reg("RDX", regs[11]);
+        print_reg("RSI", regs[10]);
+        print_reg("RDI", regs[9]);
+        print_reg("RBP", regs[8]);
+        print_reg("R8", regs[7]);
+        print_reg("R9", regs[6]);
+        print_reg("R10", regs[5]);
+        print_reg("R11", regs[4]);
+        print_reg("R12", regs[3]);
+        print_reg("R13", regs[2]);
+        print_reg("R14", regs[1]);
+        print_reg("R15", regs[0]);
+    }
+
+    if (vector == 14) {
+        arch_serial_text("  CR2=");
+        print_hex64(cr2);
+        arch_serial_text(" CR3=");
+        print_hex64(cr3);
+        arch_serial_text("\r\n  PF bits: ");
+        arch_serial_text((error & 1U) ? "present/protection " : "not-present ");
+        arch_serial_text((error & 2U) ? "write " : "read ");
+        arch_serial_text((error & 4U) ? "user " : "supervisor ");
+        if (error & 8U) arch_serial_text("reserved-bit ");
+        if (error & 16U) arch_serial_text("instruction-fetch ");
+        if (error & 32U) arch_serial_text("protection-key ");
+        if (error & 64U) arch_serial_text("shadow-stack ");
+        arch_serial_text("\r\n");
+
+        if (frame && (frame[3] & 3U) == 3U) {
+            if (frame[3] == 0x2BU) {
+                uint32_t stack_words[8] = {0};
+                arch_serial_text("  PE32 user stack dwords at ESP:\r\n");
+                if (memory_read_address_space(cr3, (uint32_t)frame[5],
+                                              stack_words, sizeof(stack_words))) {
+                    for (unsigned i = 0; i < 8; ++i) {
+                        arch_serial_text("    [ESP+");
+                        serial_print_hex(i * 4U);
+                        arch_serial_text("]=");
+                        serial_print_hex(stack_words[i]);
+                        arch_serial_text("\r\n");
+                    }
+                } else {
+                    arch_serial_text("    <stack not readable in current address space>\r\n");
+                }
+            }
+            if (cr2 == 0 && frame[2] == 0) {
+                arch_serial_text("  DIAGNOSIS: user code attempted to execute address 0. "
+                                 "Check the return address or indirect-call/IAT target above.\r\n");
+            }
+        }
+    }
+
     arch_serial_text("\r\nSystem halted.\r\n");
     for (;;) {
         __asm__ volatile("cli; hlt");

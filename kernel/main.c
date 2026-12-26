@@ -5,10 +5,12 @@
 #include "arch.h"
 #include "framebuffer.h"
 #include "desktop.h"
+#include "cursor.h"
 #include "xhci.h"
 #include "memory.h"
 #include "serial.h"
 #include "pci.h"
+#include "intel_lpss_i2c.h"
 #include "vfs.h"
 #include "lnx.h"
 #include "block.h"
@@ -16,6 +18,7 @@
 #include "input.h"
 #include "dell_touchpad.h"
 #include "mouse.h"
+#include "keyboard_ps2.h"
 #include "usb_hid.h"
 
 /* Dell touchpad state */
@@ -92,18 +95,38 @@ void kmain(void)
         halt();
     }
 
+    /* Inventory GPU/display devices before initializing the boot framebuffer. */
+    pci_debug_display_controllers();
+
     /* Inspect Intel LPSS I2C PCI controller */
 
     serial_print("Inspecting Intel LPSS I2C controller...\r\n");
 
     pci_debug_intel_lpss_i2c();
-    pci_probe_lpss_bar_size();
+    if (!intel_lpss_i2c_init()) {
+        serial_print("Dell touchpad: LPSS I2C1 transport is not available.\r\n");
+    }
 
     /* Initialize framebuffer */
 
     serial_print("Initializing framebuffer...\r\n");
 
     framebuffer_init();
+
+    serial_print("Framebuffer outputs exposed by firmware: ");
+    serial_print_hex(framebuffer_output_count());
+    serial_print("\r\n");
+    for (uint32_t output = 0; output < framebuffer_output_count(); output++) {
+        serial_print("Framebuffer output ");
+        serial_print_hex(output);
+        serial_print(" mode=");
+        serial_print_hex(framebuffer_output_width(output));
+        serial_print("x");
+        serial_print_hex(framebuffer_output_height(output));
+        serial_print(" EDID=");
+        serial_print(framebuffer_output_has_edid(output) ? "yes" : "no");
+        serial_print("\r\n");
+    }
 
     if (framebuffer_backbuffer_active()) {
         serial_print("Framebuffer: backbuffer enabled.\r\n");
@@ -136,6 +159,13 @@ void kmain(void)
 
     usb_hid_init();
     mouse_ps2_init();
+    keyboard_ps2_init();
+
+    if (dell_touchpad_hid_init(&dell_touchpad)) {
+        serial_print("Dell touchpad input driver ready.\r\n");
+    } else {
+        serial_print("Dell touchpad input driver unavailable; other pointer devices remain active.\r\n");
+    }
 
     serial_print("Input core initialized!\r\n");
 
@@ -190,7 +220,10 @@ void kmain(void)
 
     for (;;) {
         xhci_poll();
+        keyboard_ps2_poll();
         mouse_ps2_poll();
+        cursor_keyboard_poll();
+        dell_touchpad_hid_poll();
         dell_touchpad_input_update();
 
         __asm__ volatile ("pause");
