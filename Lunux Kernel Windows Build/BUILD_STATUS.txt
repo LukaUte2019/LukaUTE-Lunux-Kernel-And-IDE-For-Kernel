@@ -1,0 +1,38 @@
+LukaUTE Windows build system
+
+Build host: Windows 10/11 x64 (PowerShell)
+Kernel target: x86_64-unknown-elf (freestanding ELF, linked directly with LLD)
+Linux GNU Make build: removed
+Linux Bash build/run helpers: removed
+Windows build entry points: build.ps1, build.cmd
+Windows host test runner: test.ps1, test.cmd
+Windows QEMU runner: run-qemu.ps1
+Windows cleanup: clean.ps1
+Freestanding runtime: kernel/runtime.c supplies memset/memcpy/memmove/memcmp.
+
+Required tools: LLVM Clang + LLD, Python 3, Windows tar.exe, MSYS2 xorriso.
+Optional for host tests: MSYS2 UCRT64 GCC.
+Limine Windows utility: bundled in build/limine-binary.tar.gz.
+
+Build command:
+  .\build.ps1
+
+Kernel-only build:
+  .\build.ps1 -SkipISO
+
+Run host tests:
+  .\test.ps1
+
+The build creates LukaUTE.elf and LukaUTE.iso in the project root. The kernel
+remains a freestanding x86-64 ELF image; this is not a Linux-host build. The
+Linux ELF sample is a guest compatibility demo compiled on Windows with Clang
+and LLD.
+
+Validation performed in the development environment:
+- All kernel C files and x86-64 entry assembly compiled with Clang targeting
+  x86_64-unknown-elf.
+- LLD linked LukaUTE.elf successfully; entry point is 0xffffffff80001000.
+- All 16 host test commands passed using the local host GCC/Python toolchain.
+- The PowerShell scripts have been authored but were not executed on a Windows
+  host in this environment.
+- ISO creation and QEMU boot were not performed; xorriso and QEMU were absent.
